@@ -1,0 +1,5 @@
+#pragma once
+
+#define SWBF2VR_PROJECT_NAME "SWBF2017-VR"
+#define SWBF2VR_BRAND_NAME "TalzorMod"
+#define SWBF2VR_VERSION_STRING "1.0.0"

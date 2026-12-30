@@ -1,0 +1,15 @@
+build/
+build-msvc/
+out/
+dist/
+dumps/
+*.bin
+*.dmp
+*.log
+*.png
+*.pdb
+*.zip
+.vs/
+CMakeUserPresets.json
+re/*.bin
+re/*.dmp
