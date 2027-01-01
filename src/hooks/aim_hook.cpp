@@ -34,6 +34,8 @@ std::mutex g_provider_mutex;
 AimPoseProvider g_provider;
 
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_process_exiting{false};
+std::atomic<bool> g_state_needs_clear{false};
 std::atomic<bool> g_recenter_pending{false};
 std::atomic<bool> g_horizon_lock{true};
 std::atomic<float> g_max_turn{180.0f};
@@ -42,6 +44,8 @@ std::atomic<uint32_t> g_turn_capped{0};
 
 constexpr float kMaxPitchRad = 1.466f;  // ~84 deg (AimAssist clamps to ~85 deg)
 std::atomic<uint64_t> g_hits{0};
+std::atomic<uint64_t> g_last_raw_aim_tick_ms{0};
+std::atomic<bool> g_logged_first_aim_tick{false};
 
 std::mutex g_state_mutex;
 bool g_has_prev = false;
@@ -84,6 +88,10 @@ bool write_verified_float(uintptr_t addr, float value) {
 }
 
 void detour_aim_assist_update(float dt, uintptr_t state, uintptr_t aimer) {
+    if (g_process_exiting.load(std::memory_order_acquire)) {
+        g_orig_aim_update(dt, state, aimer);
+        return;
+    }
     crash::Scope crash_scope(crash::Step::AimUpdate);
     float yaw_before = 0.0f;
     const bool have_before = aimer != 0 &&
@@ -93,14 +101,25 @@ void detour_aim_assist_update(float dt, uintptr_t state, uintptr_t aimer) {
 
     g_hits.fetch_add(1, std::memory_order_relaxed);
     const uint64_t now = GetTickCount64();
+    if (aimer != 0) {
+        g_last_raw_aim_tick_ms.store(now, std::memory_order_relaxed);
+        if (!g_logged_first_aim_tick.exchange(true, std::memory_order_relaxed)) {
+            log::write("aim_hook: first AimAssist::update tick observed (vr_aim_active=%d aimer=0x%llX)",
+                       g_active.load(std::memory_order_relaxed) ? 1 : 0,
+                       static_cast<unsigned long long>(aimer));
+        }
+    }
 
     if (!g_active.load(std::memory_order_relaxed) || aimer == 0) {
-        std::lock_guard<std::mutex> lock(g_state_mutex);
-        g_has_prev = false;
-        g_live_valid = false;
-        g_pending_snap_yaw = 0.0f;
+        if (g_state_needs_clear.exchange(false, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            g_has_prev = false;
+            g_live_valid = false;
+            g_pending_snap_yaw = 0.0f;
+        }
         return;
     }
+    g_state_needs_clear.store(true, std::memory_order_relaxed);
 
     AimPoseProvider provider_copy;
     {
@@ -490,10 +509,12 @@ bool install_aim_hook(AimPoseProvider provider) {
     }
 
     g_aim_target = reinterpret_cast<void*>(target_va);
-    if (MH_CreateHook(g_aim_target, reinterpret_cast<void*>(&detour_aim_assist_update),
-                      reinterpret_cast<void**>(&g_orig_aim_update)) != MH_OK ||
-        MH_EnableHook(g_aim_target) != MH_OK) {
-        log::write("aim_hook: MinHook failed at %p", g_aim_target);
+    const MH_STATUS st_c = MH_CreateHook(g_aim_target, reinterpret_cast<void*>(&detour_aim_assist_update),
+                                         reinterpret_cast<void**>(&g_orig_aim_update));
+    const MH_STATUS st_e = (st_c == MH_OK) ? MH_EnableHook(g_aim_target) : st_c;
+    if (st_c != MH_OK || st_e != MH_OK) {
+        log::write("aim_hook: MinHook failed at %p (create=%s enable=%s)",
+                   g_aim_target, MH_StatusToString(st_c), MH_StatusToString(st_e));
         return false;
     }
 
@@ -529,7 +550,18 @@ void set_head_aim_active(bool active) {
 }
 
 void disable_aim_for_process_exit_lockfree() {
+    g_process_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    g_last_raw_aim_tick_ms.store(0, std::memory_order_relaxed);
+}
+
+bool is_gameplay_aim_active(uint64_t max_age_ms) {
+    const uint64_t raw_ms = g_last_raw_aim_tick_ms.load(std::memory_order_relaxed);
+    if (raw_ms == 0) {
+        return false;
+    }
+    const uint64_t now = GetTickCount64();
+    return now >= raw_ms && (now - raw_ms) <= max_age_ms;
 }
 
 void request_aim_recenter() {
@@ -558,7 +590,10 @@ HeadAimState get_head_aim_state() {
     std::lock_guard<std::mutex> lock(g_state_mutex);
     const uint64_t now = GetTickCount64();
     const uint64_t age = (now >= g_last_tick_ms) ? (now - g_last_tick_ms) : 0ull;
+    const uint64_t raw_ms = g_last_raw_aim_tick_ms.load(std::memory_order_relaxed);
+    const uint64_t raw_age = (raw_ms != 0 && now >= raw_ms) ? (now - raw_ms) : 1000ull;
     st.live = st.active && g_live_valid && age <= 150ull;
+    st.gameplay_active = (raw_ms != 0 && raw_age <= 150ull);
     st.is_hand = g_last_is_hand;
     st.hand_tracked = g_last_hand_tracked;
     st.applied_yaw = g_applied_yaw;

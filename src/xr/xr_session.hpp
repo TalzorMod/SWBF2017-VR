@@ -38,6 +38,7 @@ struct HeadAimTracking {
     float applied_pitch = 0.0f;
     bool is_hand = false;
     bool hand_tracked = false;
+    bool hero_1p_active = false;
 };
 
 struct WeaponHandPose {
@@ -129,6 +130,13 @@ bool should_capture_vr_ui_overlay(bool use_native,
                                   bool aim_live,
                                   bool in_menu_diorama,
                                   bool in_game_menu = true);
+// Returns true when Frostbite has stopped submitting 3D world views (e.g. pre-rendered 2D Bink
+// campaign cutscenes or fullscreen 2D loading movies) so we should present the live 2D backbuffer
+// directly as an opaque VR Theater Quad without tearing down StereoSBS/Mono6DOF.
+bool should_use_auto_2d_cutscene(RenderMode mode,
+                                 uint32_t stale_world_frames,
+                                 bool aim_live,
+                                 bool in_menu_diorama);
 // Decides whether to composite the backbuffer HUD/menu overlay onto VR eyes and how strongly
 // to dim the 3D background behind 2D menus (Pause / Defeat / Continue / Error dialogs).
 // Starfighter/Vehicle gameplay (!aim_live && !in_menu_diorama && !in_game_menu) gets 0.0 dim.
@@ -150,6 +158,9 @@ DXGI_FORMAT select_preferred_swapchain_format(const int64_t* formats, size_t cou
 // Returns true when the blit/quad pixel shader must apply software Linear->sRGB OETF
 // (linear shader math writing into a non-sRGB UNORM swapchain).
 bool should_encode_srgb_in_shader(DXGI_FORMAT target_format, bool is_linear);
+// Maps typeless Frostbite render-target formats (e.g. R16G16B16A16_TYPELESS, R10G10B10A2_TYPELESS)
+// to a concrete typed RTV format suitable for ID3D11Device::CreateRenderTargetView.
+DXGI_FORMAT make_rtv_format(DXGI_FORMAT fmt);
 
 // Prevents Windows Display / System Sleep during active VR sessions (no PC mouse/keyboard input
 // for 10+ minutes otherwise drops Fullscreen Exclusive HDR -> Windowed SDR and causes resize hitches).
@@ -289,7 +300,8 @@ public:
                     bool depth_reversed_z = true,
                     bool in_menu_diorama = false,
                     bool native_eye_is_pq = true,
-                    bool in_game_menu = true);
+                    bool in_game_menu = true,
+                    bool auto_2d_cutscene = false);
 
     void set_head_aim_query(HeadAimQueryFn fn);
     void set_muzzle_origin_query(MuzzleOriginQueryFn fn);
@@ -343,7 +355,8 @@ public:
     void clear_backbuffer_for_hud(IDXGISwapChain* swap_chain,
                                   ID3D11Device* device,
                                   ID3D11DeviceContext* context,
-                                  ID3D11RenderTargetView* orig_world_rtv = nullptr);
+                                  ID3D11RenderTargetView* orig_world_rtv = nullptr,
+                                  ID3D11Texture2D* orig_world_tex = nullptr);
 
     void on_resize(uint32_t new_width, uint32_t new_height);
     void recenter();
@@ -351,6 +364,7 @@ public:
     void shutdown();
     bool get_backbuffer_size(uint32_t& out_w, uint32_t& out_h) const;
     bool is_backbuffer_hdr_float() const;
+    void sync_backbuffer_format(IDXGISwapChain* swap_chain);
     bool get_target_eye_size(float vr_scale, uint32_t& out_w, uint32_t& out_h) const;
     PerfWindowStats consume_perf_window_stats();
     XrStatusSnapshot status() const;

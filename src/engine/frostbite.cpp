@@ -321,6 +321,7 @@ void resolve_typeinfo_locked() {
     g_sym.ci_mesh_settings = find_ti("MeshSettings");
     g_sym.ci_ui_settings = find_ti("UISettings");
     g_sym.ci_texture_settings = 0;
+    g_sym.ci_aniso_settings = 0;
 
     auto load_fields = [](uintptr_t ti, std::unordered_map<std::string, FieldMeta>& out) {
         out.clear();
@@ -446,6 +447,7 @@ void resolve_typeinfo_locked() {
     pick(f, "VignetteEnable", g_fld.pps_vignette_enable, 1);
     pick(f, "FilmGrainEnable", g_fld.pps_film_grain_enable, 1);
     pick(f, "SpriteDofEnable", g_fld.pps_sprite_dof_enable, 1);
+    pick(f, "TransparentDofEnable", g_fld.pps_transparent_dof_enable, 1);
     pick(f, "DynamicAOEnable", g_fld.pps_dynamic_ao_enable, 1);
     pick(f, "IronsightsDofEnable", g_fld.pps_ironsights_dof_enable, 1);
     pick(f, "DynamicAOTemporalFilterEnable", g_fld.pps_dynamic_ao_temporal_filter, 1);
@@ -471,31 +473,30 @@ void resolve_typeinfo_locked() {
     load_fields(g_sym.ci_ui_settings, f);
     pick(f, "DrawEnable", g_fld.uis_draw_enable, 1);
 
-    auto try_texture_fields = [&](uintptr_t ci) -> bool {
-        if (!ci) return false;
-        const size_t before_mip = g_fld.tex_mip_bias;
-        const size_t before_aniso = g_fld.tex_max_anisotropy;
-        load_fields(ci, f);
-        if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "MipmapBias", g_fld.tex_mip_bias, 4);
-        if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "TextureMipmapBias", g_fld.tex_mip_bias, 4);
-        if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "TextureStreamingMipmapBias", g_fld.tex_mip_bias, 4);
-        if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "ShaderMipmapBias", g_fld.tex_mip_bias, 4);
-        if (g_fld.tex_max_anisotropy == ResolvedFieldOffsets::kInvalid) pick(f, "ForceMaxAnisotropy", g_fld.tex_max_anisotropy, 4);
-        if (g_fld.tex_max_anisotropy == ResolvedFieldOffsets::kInvalid) pick(f, "MaxAnisotropy", g_fld.tex_max_anisotropy, 4);
-        return g_fld.tex_mip_bias != before_mip || g_fld.tex_max_anisotropy != before_aniso;
-    };
-    // Search ShaderSystemSettings & TextureSettings candidates in priority order until we actually
-    // find a settings object that exposes MipmapBias / ForceMaxAnisotropy (in SWBF2 2017,
-    // TextureSettings often lacks ForceMaxAnisotropy while ShaderSystemSettings carries MipmapBias).
+    // Resolve MipmapBias and ForceMaxAnisotropy independently (in SWBF2 2017, MipmapBias may live
+    // on ShaderSystemSettings while ForceMaxAnisotropy lives on TextureSettings or RenderSettings).
     for (const char* cname : {"ShaderSystemSettings", "TextureSettings", "TextureStreamingSettings", "RenderSettings"}) {
         const uintptr_t ci = find_ti(cname);
-        if (ci != 0 && try_texture_fields(ci)) {
-            g_sym.ci_texture_settings = ci;
-            if (g_fld.tex_mip_bias != ResolvedFieldOffsets::kInvalid &&
-                g_fld.tex_max_anisotropy != ResolvedFieldOffsets::kInvalid) {
-                break;
+        if (!ci) continue;
+        load_fields(ci, f);
+        if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) {
+            pick(f, "MipmapBias", g_fld.tex_mip_bias, 4);
+            if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "TextureMipmapBias", g_fld.tex_mip_bias, 4);
+            if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "TextureStreamingMipmapBias", g_fld.tex_mip_bias, 4);
+            if (g_fld.tex_mip_bias == ResolvedFieldOffsets::kInvalid) pick(f, "ShaderMipmapBias", g_fld.tex_mip_bias, 4);
+            if (g_fld.tex_mip_bias != ResolvedFieldOffsets::kInvalid) {
+                g_sym.ci_texture_settings = ci;
             }
-            // Keep g_sym.ci_texture_settings bound to the single class whose offsets we recorded.
+        }
+        if (g_fld.tex_max_anisotropy == ResolvedFieldOffsets::kInvalid) {
+            pick(f, "ForceMaxAnisotropy", g_fld.tex_max_anisotropy, 4);
+            if (g_fld.tex_max_anisotropy == ResolvedFieldOffsets::kInvalid) pick(f, "MaxAnisotropy", g_fld.tex_max_anisotropy, 4);
+            if (g_fld.tex_max_anisotropy != ResolvedFieldOffsets::kInvalid) {
+                g_sym.ci_aniso_settings = ci;
+            }
+        }
+        if (g_fld.tex_mip_bias != ResolvedFieldOffsets::kInvalid &&
+            g_fld.tex_max_anisotropy != ResolvedFieldOffsets::kInvalid) {
             break;
         }
     }
@@ -615,6 +616,10 @@ bool resolve_symbols() {
         }
         Sleep(200);
     }
+
+    // Cache .text/.rdata once after decryption settles so all 45+ AOB scans complete in <100ms
+    // instead of ~2s (and before Frostbite's boot heap arenas fill MinHook's +-1 GB window).
+    mem::SectionScanCacheScope scan_cache;
 
     auto scan_fn = [](const char* label, std::string_view pat) -> uintptr_t {
         size_t cnt = 0;
@@ -777,6 +782,60 @@ bool resolve_symbols() {
         "ModelRenderCache::draw",
         "48 8B C4 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 88 FB FF FF 48 81 EC 40 05 00 00 48 C7 85 B8 01 00 00 FE FF FF FF 48 89 58 18");
 
+    g_sym.model_render_cache_apply_view_filter_fn = scan_fn(
+        "ModelRenderCache::applyViewFilterToMeshModel",
+        "48 89 5C 24 18 55 56 41 56 48 83 EC 20 4C 8B 09 48 8B EA 48 8B 9A 10 01 00 00 4C 8B F1 45 0F B6 01 41 F6 C0 04");
+
+    g_sym.model_render_cache_upload_bones_fn = scan_fn(
+        "ModelRenderCache::uploadSkinningBones",
+        "48 8B C4 55 41 54 41 56 41 57 48 81 EC 38 01 00 00 4C 8B 7A 08 48 89 58 D8 48 89 70 D0 49 8B F1 48 89 78 C8 49 8B F8 45 8B A7 B8 01 00 00");
+
+    g_sym.cloth_get_render_stream_fn = scan_fn(
+        "Cloth::getRenderStream",
+        "48 8B C4 57 48 83 EC 70 48 C7 40 A8 FE FF FF FF 48 89 58 10 48 89 68 18 48 89 70 20 49 8B E8 48 8B F2 48 8B F9 48 8D 1D ?? ?? ?? ?? 48 89 58 08 48 8B CB E8 ?? ?? ?? ?? 90 80 BF 90 02 00 00 00");
+
+    g_sym.cloth_gpu_submit_cs_fn = scan_fn(
+        "ClothWrappingGPU::submitCS",
+        "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 55 41 57 48 8D 6C 24 B0 48 81 EC 50 01 00 00 48 8B 81 70 03 00 00 45 33 ED");
+
+    // Derive EAClothGPUWrappingRenderer** directly from ClothWrappingGPU::submitCS+0x1E7 (add rsi, [rip+rel32]).
+    if (g_sym.cloth_gpu_submit_cs_fn != 0) {
+        uint8_t add_bytes[3]{};
+        if (mem::safe_read(g_sym.cloth_gpu_submit_cs_fn + 0x1E7u, add_bytes, sizeof(add_bytes)) &&
+            add_bytes[0] == 0x48u && add_bytes[1] == 0x03u && add_bytes[2] == 0x35u) {
+            if (auto mgr_ptr = mem::resolve_rip_rel32(g_sym.cloth_gpu_submit_cs_fn + 0x1E7u, 3u, 7u);
+                mgr_ptr.has_value()) {
+                g_sym.cloth_gpu_mgr_ptr = *mgr_ptr;
+                log::write("frostbite: resolved EAClothGPUWrappingRenderer* -> 0x%llX",
+                           static_cast<unsigned long long>(*mgr_ptr));
+            }
+        }
+    }
+
+    g_sym.game_renderer_merge_fn = scan_fn(
+        "GameRenderer::merge",
+        "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D A8 88 FD FF FF 48 81 EC 38 03 00 00 48 C7 85 30 01 00 00 FE FF FF FF");
+
+    // Derive SkinningBufferManager** directly from uploadSkinningBones+0x35 (call getSkinningMgr -> mov rax, [rip+rel32]).
+    if (g_sym.model_render_cache_upload_bones_fn != 0) {
+        uint8_t call_op = 0u;
+        if (mem::safe_read(g_sym.model_render_cache_upload_bones_fn + 0x35u, &call_op, 1u) && call_op == 0xE8u) {
+            if (auto getter = mem::resolve_rip_rel32(g_sym.model_render_cache_upload_bones_fn + 0x35u, 1u, 5u);
+                getter.has_value()) {
+                uint8_t mov_bytes[3]{};
+                if (mem::safe_read(*getter, mov_bytes, sizeof(mov_bytes)) &&
+                    mov_bytes[0] == 0x48u && mov_bytes[1] == 0x8Bu && mov_bytes[2] == 0x05u) {
+                    if (auto mgr_ptr = mem::resolve_rip_rel32(*getter, 3u, 7u); mgr_ptr.has_value()) {
+                        g_sym.skinning_buffer_mgr_ptr = *mgr_ptr;
+                        log::write("frostbite: resolved SkinningBufferManager* -> 0x%llX (getter=0x%llX)",
+                                   static_cast<unsigned long long>(*mgr_ptr),
+                                   static_cast<unsigned long long>(*getter));
+                    }
+                }
+            }
+        }
+    }
+
     g_sym.dx11_cmd_ps_set_shader_fn = scan_fn(
         "Dx11Cmd::PSSetShader",
         "48 8B 02 4C 8B D2 48 8B 51 10 45 33 C9 45 33 C0 49 8B CA 48 8B 12 48 FF 60 48");
@@ -812,6 +871,97 @@ bool resolve_symbols() {
     g_sym.client_enter_state_fn = scan_fn(
         "Client::enterState",
         "40 55 53 56 57 41 56 48 8D 6C 24 F0 48 81 EC 10 01 00 00 48 C7 44 24 28 FE FF FF FF 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 00 41 8B D8 4C 63 F2 48 8B F1");
+
+    g_sym.soldier_3p_cam_compute_fn = scan_fn(
+        "SoldierThirdPersonCamera::computeTransform",
+        "48 8B C4 F3 0F 11 48 10 55 53 56 57 41 54 41 56 41 57 48 8D 6C 24 90 48 81 EC 70 01 00 00 F3 41 0F 10 90 68 01 00 00");
+
+    g_sym.soldier_3p_fill_sim_state_fn = scan_fn(
+        "SoldierCameraComponent::fillThirdPersonSimState",
+        "48 8B C4 57 48 81 EC B0 00 00 00 48 C7 44 24 20 FE FF FF FF 48 89 58 18 48 89 70 20 0F 29 70 E8 0F 29 78 D8 44 0F 29 40 C8 48 8B FA 48 8B F1 48 8B 89 20 02 00 00");
+
+    g_sym.mesh_model_manager_ptr = scan_rip(
+        "MeshModelManager*",
+        "66 83 4C 24 64 40 89 5C 24 5C 48 8B 0D ?? ?? ?? ?? 48 8B 01 4C 8D 44 24 30 8B 17 FF 90 F0 00 00 00",
+        10, 3, 7);
+
+    g_sym.skeleton_manager_ptr = scan_rip(
+        "SkeletonManager*",
+        "8B 43 24 85 C0 74 34 48 8B 0D ?? ?? ?? ?? 83 C0 FE 8B D0 48 83 E9 80 E8 ?? ?? ?? ?? 4C 8B C7 48 8B CB 8B 50 64",
+        7, 3, 7);
+
+    {
+        size_t cull_cnt = 0;
+        constexpr const char* kSpatialCullAob =
+            "0F B7 93 90 02 00 00 0F 58 C6 48 8B 0D ?? ?? ?? ?? 4C 8D 44 24 30 0F 29 44 24 30 E8 ?? ?? ?? ?? 48 8D 8B E0 02 00 00";
+        if (auto hit = mem::aob_scan_unique_section(".text", kSpatialCullAob, &cull_cnt); hit.has_value()) {
+            if (auto tree_ptr = mem::resolve_rip_rel32(*hit + 10, 3, 7); tree_ptr.has_value()) {
+                g_sym.spatial_cull_tree_ptr = *tree_ptr;
+            }
+            if (auto upd_fn = mem::resolve_rip_rel32(*hit + 27, 1, 5); upd_fn.has_value()) {
+                g_sym.spatial_cull_update_sphere_fn = *upd_fn;
+            }
+            log::write("frostbite: AOB 'SpatialCullTree::updateSphere' -> tree=0x%llX fn=0x%llX (site 0x%llX)",
+                       static_cast<unsigned long long>(g_sym.spatial_cull_tree_ptr),
+                       static_cast<unsigned long long>(g_sym.spatial_cull_update_sphere_fn),
+                       static_cast<unsigned long long>(*hit));
+        } else {
+            log::write("frostbite: AOB 'SpatialCullTree::updateSphere' failed (matches=%zu)", cull_cnt);
+        }
+    }
+
+    g_sym.soldier_weapon_update_sockets_fn = scan_fn(
+        "ClientSoldierWeapon::updateSocketTransforms",
+        "48 89 5C 24 10 48 89 6C 24 18 57 48 83 EC 70 48 8B B9 40 01 00 00 48 8B DA 48 8B A9 48 01 00 00 48 3B FD 0F 84 ?? ?? ?? ??");
+
+    g_sym.socket_attach_update_children_fn = scan_fn(
+        "SocketAttachment::updateChildren",
+        "48 8B C4 55 57 41 56 48 8D A8 58 FF FF FF 48 81 EC 90 01 00 00 48 8B 3A 4C 8B 72 08 49 3B FE 0F 84 ?? ?? ?? ??");
+
+    g_sym.multi_transform_get_bone_fn = scan_fn(
+        "MultiTransform::getBoneTransform",
+        "40 53 56 57 48 81 EC 00 01 00 00 8B F2 49 8B D8 48 8B 91 E0 00 00 00 48 8B F9 48 85 D2 75 0D 32 C0 48 81 C4 00 01 00 00 5F 5E 5B C3");
+
+    g_sym.subset_transform_update_fn = scan_fn(
+        "SubsetTransform::update",
+        "40 55 53 48 8D AC 24 98 FC FF FF 48 81 EC 68 04 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 B0 02 00 00 48 8B D9 48 8B 49 18 48 85 C9 75 27");
+
+    g_sym.ant_get_bone_transform_fn = scan_fn(
+        "AntAnimatableInstance::getBoneTransform",
+        "40 53 48 83 EC 70 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 60 80 79 48 00 49 8B D8 75 3B F3 0F 10 0D ?? ?? ?? ?? 66 0F");
+
+    g_sym.game_anim_update_bone_outputs_fn = scan_fn(
+        "GameAnimatable::updateBoneOutputs",
+        "4C 8B DC 57 48 81 EC A0 00 00 00 80 B9 C8 00 00 00 00 48 8B F9 0F 84 ?? ?? ?? ?? 8B 81 BC 00 00 00 39 81 C0 00 00 00");
+
+    g_sym.game_anim_update_bound_entity_fn = scan_fn(
+        "GameAnimatable::updateBoundEntity",
+        "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56 41 57 48 8D 6C 24 C9 48 81 EC C0 00 00 00 4C 8B 49 08 33 DB 4D 8B E0 48 8B F2 4C 8B F1");
+
+    g_sym.transform_query_update_fn = scan_fn(
+        "TransformQueryEntity::update",
+        "40 53 48 83 EC 70 48 8B DA 48 8B 92 88 00 00 00 4C 8B 4A 38 4D 85 C9 0F 84");
+
+    // EmitterMesh::build (0x14092EAE9): mov rax, [rip+rel32] (EmitterManager**) followed by +0x9E8/+0x9E0 count.
+    if (auto em_hit = mem::aob_scan_unique_section(
+            ".text",
+            "48 8B 05 ?? ?? ?? ?? 48 8B B8 E8 09 00 00 48 2B B8 E0 09 00 00 48 C1 FF 03");
+        em_hit.has_value()) {
+        if (auto em_ptr = mem::resolve_rip_rel32(*em_hit, 3u, 7u); em_ptr.has_value()) {
+            g_sym.emitter_manager_ptr = *em_ptr;
+            log::write("frostbite: resolved EmitterManager** -> 0x%llX (at=0x%llX)",
+                       static_cast<unsigned long long>(*em_ptr),
+                       static_cast<unsigned long long>(*em_hit));
+        }
+    }
+
+    g_sym.emitter_mesh_build_fn = scan_fn(
+        "EmitterMesh::build",
+        "48 8B C4 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 D8 F6 FF FF 48 81 EC 00 0A 00 00 48 C7 85 68 03 00 00 FE FF FF FF 48 89 58 18 0F");
+
+    g_sym.emitter_graph_pack_gpu_fn = scan_fn(
+        "EmitterGraph::packGpuData",
+        "48 89 5C 24 18 55 56 57 48 8D 6C 24 F0 48 81 EC 10 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 00 41 B9 40 00 00 00 C7 44 24 20");
 
     // Wait briefly (up to 10s) for Frostbite static TypeInfo registration to complete
     // if dinput8.dll loaded early via the PE import table before CRT init finished.
@@ -1066,6 +1216,9 @@ std::string format_symbols_summary() {
       << " Root1=0x" << g_sym.wvd_root1_name_addr
       << " CalcExp=0x" << g_sym.calculate_exposure_fn
       << " MrcDraw=0x" << g_sym.model_render_cache_draw_fn
+      << " MrcFilter=0x" << g_sym.model_render_cache_apply_view_filter_fn
+      << " MrcBones=0x" << g_sym.model_render_cache_upload_bones_fn
+      << " ClothStream=0x" << g_sym.cloth_get_render_stream_fn
       << " CmdPS=0x" << g_sym.dx11_cmd_ps_set_shader_fn
       << " CmdVS=0x" << g_sym.dx11_cmd_vs_set_shader_fn
       << " CompPin=0x" << g_sym.dx11_compile_and_pin_fn
@@ -1118,6 +1271,8 @@ std::string format_status() {
     const uintptr_t pps = get_settings_by_class_info(g_sym.ci_global_post_process_settings);
     const uintptr_t ms = get_settings_by_class_info(g_sym.ci_mesh_settings);
     const uintptr_t tex = get_settings_by_class_info(g_sym.ci_texture_settings);
+    const uintptr_t aniso_obj = (g_sym.ci_aniso_settings == g_sym.ci_texture_settings)
+        ? tex : get_settings_by_class_info(g_sym.ci_aniso_settings);
     const uintptr_t dynres_obj = (g_sym.ci_dynres_settings == g_sym.ci_game_render_settings)
         ? grs
         : get_settings_by_class_info(g_sym.ci_dynres_settings);
@@ -1161,10 +1316,8 @@ std::string format_status() {
     read_val(pps, g_fld.pps_enable_lens_distortion, lens);
     read_val(pps, g_fld.pps_chromatic_aberration_allowed, ca_allow);
     if (ms) read_val(ms, g_fld.ms_global_lod_scale, lod_scale);
-    if (tex) {
-        read_val(tex, g_fld.tex_mip_bias, mip_bias);
-        read_val(tex, g_fld.tex_max_anisotropy, force_aniso);
-    }
+    if (tex) read_val(tex, g_fld.tex_mip_bias, mip_bias);
+    if (aniso_obj) read_val(aniso_obj, g_fld.tex_max_anisotropy, force_aniso);
 
     uint8_t ui_draw = 1;
     read_val(uis, g_fld.uis_draw_enable, ui_draw);
@@ -1198,7 +1351,7 @@ std::string format_status() {
         o << "N/A";
     }
     o << " aniso=";
-    if (tex && g_fld.tex_max_anisotropy != ResolvedFieldOffsets::kInvalid) {
+    if (aniso_obj && g_fld.tex_max_anisotropy != ResolvedFieldOffsets::kInvalid) {
         o << force_aniso;
     } else {
         o << "N/A";
@@ -1317,6 +1470,8 @@ std::string set_vr_clean(bool enable, const VrQualityConfig& quality) {
     const uintptr_t pps = get_settings_by_class_info(g_sym.ci_global_post_process_settings);
     const uintptr_t ms = get_settings_by_class_info(g_sym.ci_mesh_settings);
     const uintptr_t tex = get_settings_by_class_info(g_sym.ci_texture_settings);
+    const uintptr_t aniso_obj = (g_sym.ci_aniso_settings == g_sym.ci_texture_settings)
+        ? tex : get_settings_by_class_info(g_sym.ci_aniso_settings);
     const uintptr_t dynres_obj = (g_sym.ci_dynres_settings == g_sym.ci_game_render_settings)
         ? grs
         : get_settings_by_class_info(g_sym.ci_dynres_settings);
@@ -1378,9 +1533,9 @@ std::string set_vr_clean(bool enable, const VrQualityConfig& quality) {
             read_val<float>(ms, g_fld.ms_global_lod_scale, g_saved_lod_scale);
             g_have_saved_mesh = true;
         }
-        if (enable && tex && !g_have_saved_tex) {
-            read_val<float>(tex, g_fld.tex_mip_bias, g_saved_mip_bias);
-            read_val<int32_t>(tex, g_fld.tex_max_anisotropy, g_saved_force_aniso);
+        if (enable && (tex || aniso_obj) && !g_have_saved_tex) {
+            if (tex) read_val<float>(tex, g_fld.tex_mip_bias, g_saved_mip_bias);
+            if (aniso_obj) read_val<int32_t>(aniso_obj, g_fld.tex_max_anisotropy, g_saved_force_aniso);
             g_have_saved_tex = true;
         }
 
@@ -1430,9 +1585,9 @@ std::string set_vr_clean(bool enable, const VrQualityConfig& quality) {
                 ok_writes += write_val<uint8_t>(wrs, g_fld.wrs_local_reflection_enable,
                                                 quality.enable_local_reflections ? 1u : 0u) ? 1 : 0;
                 ok_writes += write_val<uint8_t>(wrs, g_fld.wrs_volumetric_lighting_taa_enable,
-                                                quality.allow_temporal_ao ? 1u : 0u) ? 1 : 0;
+                                                quality.allow_temporal_volumetrics ? 1u : 0u) ? 1 : 0;
                 ok_writes += write_val<uint8_t>(wrs, g_fld.wrs_volumetric_media_temporal,
-                                                quality.allow_temporal_ao ? 1u : 0u) ? 1 : 0;
+                                                quality.allow_temporal_volumetrics ? 1u : 0u) ? 1 : 0;
                 ok_writes += write_val<uint32_t>(wrs, g_fld.wrs_frame_synthesis_mode, 0u) ? 1 : 0;
                 ok_writes += write_val<uint8_t>(wrs, g_fld.wrs_shadowmaps_enable, 1u) ? 1 : 0;
                 ok_writes += write_val<uint8_t>(wrs, g_fld.wrs_generate_shadowmaps_enable, 1u) ? 1 : 0;
@@ -1488,6 +1643,7 @@ std::string set_vr_clean(bool enable, const VrQualityConfig& quality) {
             ok_writes += write_val(pps, g_fld.pps_vignette_enable, off_val) ? 1 : 0;
             ok_writes += write_val(pps, g_fld.pps_film_grain_enable, off_val) ? 1 : 0;
             ok_writes += write_val(pps, g_fld.pps_sprite_dof_enable, off_val) ? 1 : 0;
+            ok_writes += write_val(pps, g_fld.pps_transparent_dof_enable, off_val) ? 1 : 0;
             ok_writes += write_val(pps, g_fld.pps_ironsights_dof_enable, off_val) ? 1 : 0;
             if (enable) {
                 ok_writes += write_val<uint8_t>(pps, g_fld.pps_screen_space_raytrace_enable, 0u) ? 1 : 0;
@@ -1538,15 +1694,15 @@ std::string set_vr_clean(bool enable, const VrQualityConfig& quality) {
                 g_have_saved_mesh = false;
             }
         }
-        if (tex) {
+        if (tex || aniso_obj) {
             if (enable) {
-                ok_writes += write_val<float>(tex, g_fld.tex_mip_bias, eff_mip) ? 1 : 0;
-                if (eff_aniso >= 0) {
-                    ok_writes += write_val<int32_t>(tex, g_fld.tex_max_anisotropy, eff_aniso) ? 1 : 0;
+                if (tex) ok_writes += write_val<float>(tex, g_fld.tex_mip_bias, eff_mip) ? 1 : 0;
+                if (aniso_obj && eff_aniso >= 0) {
+                    ok_writes += write_val<int32_t>(aniso_obj, g_fld.tex_max_anisotropy, eff_aniso) ? 1 : 0;
                 }
             } else if (g_have_saved_tex) {
-                ok_writes += write_val<float>(tex, g_fld.tex_mip_bias, g_saved_mip_bias) ? 1 : 0;
-                ok_writes += write_val<int32_t>(tex, g_fld.tex_max_anisotropy, g_saved_force_aniso) ? 1 : 0;
+                if (tex) ok_writes += write_val<float>(tex, g_fld.tex_mip_bias, g_saved_mip_bias) ? 1 : 0;
+                if (aniso_obj) ok_writes += write_val<int32_t>(aniso_obj, g_fld.tex_max_anisotropy, g_saved_force_aniso) ? 1 : 0;
                 g_have_saved_tex = false;
             }
         }
@@ -1583,6 +1739,8 @@ void enforce_vr_clean(const VrQualityConfig& quality) {
     const uintptr_t pps = get_settings_by_class_info(g_sym.ci_global_post_process_settings);
     const uintptr_t ms = get_settings_by_class_info(g_sym.ci_mesh_settings);
     const uintptr_t tex = get_settings_by_class_info(g_sym.ci_texture_settings);
+    const uintptr_t aniso_obj = (g_sym.ci_aniso_settings == g_sym.ci_texture_settings)
+        ? tex : get_settings_by_class_info(g_sym.ci_aniso_settings);
     const uintptr_t dynres_obj = (g_sym.ci_dynres_settings == g_sym.ci_game_render_settings)
         ? grs
         : get_settings_by_class_info(g_sym.ci_dynres_settings);
@@ -1624,9 +1782,9 @@ void enforce_vr_clean(const VrQualityConfig& quality) {
             note("aa", ensure_val<uint32_t>(wrs, g_fld.wrs_post_process_aa_mode, eng_aa));
         }
         note("volTaa", ensure_val<uint8_t>(wrs, g_fld.wrs_volumetric_lighting_taa_enable,
-                            quality.allow_temporal_ao ? 1u : 0u));
+                            quality.allow_temporal_volumetrics ? 1u : 0u));
         note("volTemp", ensure_val<uint8_t>(wrs, g_fld.wrs_volumetric_media_temporal,
-                            quality.allow_temporal_ao ? 1u : 0u));
+                            quality.allow_temporal_volumetrics ? 1u : 0u));
         note("fsynth", ensure_val<uint32_t>(wrs, g_fld.wrs_frame_synthesis_mode, 0u));
         note("mblur", ensure_val<uint8_t>(wrs, g_fld.wrs_motion_blur_enable, 0u));
         note("lrefl", ensure_val<uint8_t>(wrs, g_fld.wrs_local_reflection_enable,
@@ -1655,6 +1813,7 @@ void enforce_vr_clean(const VrQualityConfig& quality) {
         note("vig", ensure_val<uint8_t>(pps, g_fld.pps_vignette_enable, 0u));
         note("grain", ensure_val<uint8_t>(pps, g_fld.pps_film_grain_enable, 0u));
         note("sprDof", ensure_val<uint8_t>(pps, g_fld.pps_sprite_dof_enable, 0u));
+        note("trDof", ensure_val<uint8_t>(pps, g_fld.pps_transparent_dof_enable, 0u));
         note("isDof", ensure_val<uint8_t>(pps, g_fld.pps_ironsights_dof_enable, 0u));
         note("ssr", ensure_val<uint8_t>(pps, g_fld.pps_screen_space_raytrace_enable, 0u));
         note("lens", ensure_val<uint8_t>(pps, g_fld.pps_enable_lens_distortion, 0u));
@@ -1683,9 +1842,9 @@ void enforce_vr_clean(const VrQualityConfig& quality) {
     }
     if (tex) {
         note("mip", ensure_float(tex, g_fld.tex_mip_bias, eff_mip));
-        if (eff_aniso >= 0) {
-            note("aniso", ensure_val<int32_t>(tex, g_fld.tex_max_anisotropy, eff_aniso));
-        }
+    }
+    if (aniso_obj && eff_aniso >= 0) {
+        note("aniso", ensure_val<int32_t>(aniso_obj, g_fld.tex_max_anisotropy, eff_aniso));
     }
     if (drift_writes > 0) {
         if (drifted != g_last_drift_key && g_drift_log_count < 8u) {

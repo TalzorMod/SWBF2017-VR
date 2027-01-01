@@ -123,9 +123,11 @@ bool install_startup_hook(uintptr_t addr,
         return false;
     }
     void* target = reinterpret_cast<void*>(addr);
-    if (MH_CreateHook(target, detour_fn, out_orig) != MH_OK ||
-        MH_EnableHook(target) != MH_OK) {
-        log::write("sky_hook: MinHook failed for %s at %p", label, target);
+    const MH_STATUS st_c = MH_CreateHook(target, detour_fn, out_orig);
+    const MH_STATUS st_e = (st_c == MH_OK) ? MH_EnableHook(target) : st_c;
+    if (st_c != MH_OK || st_e != MH_OK) {
+        log::write("sky_hook: MinHook failed for %s at %p (create=%s enable=%s)",
+                   label, target, MH_StatusToString(st_c), MH_StatusToString(st_e));
         return false;
     }
 

@@ -91,6 +91,7 @@ uint64_t g_quit_confirm_until_ms = 0;
 float g_smoothed_vignette = 0.0f;
 uint64_t g_last_vignette_ms = 0;
 uint64_t g_snap_vignette_until_ms = 0;
+std::atomic<bool> g_core_hooks_installed{false};
 std::atomic<bool> g_logged_cam_state{false};
 xr::ControllerShortcutProcessor g_shortcuts;
 xr::StickDpadProcessor g_stick_dpad;
@@ -146,9 +147,13 @@ engine::VrQualityConfig build_vr_quality_config(xr::RenderMode mode, const confi
     if (mode == xr::RenderMode::StereoSBS) {
         q.aa_mode = engine::parse_aa_mode(cfg.sbs_aa_mode);
         q.enable_hbao = cfg.vr_hbao;
-        // Per-view HBAO temporal table (0x14405A368[viewIdx*0x270]) & per-view volumetric
-        // temporal modules (WorldRenderer+0xB10[viewIdx]) are natively isolated for Root0/Root1.
-        q.allow_temporal_ao = true;
+        // Disable cross-eye temporal HBAO (DynamicAOTemporalFilterEnable = 0, matching Vanilla SWBF2 2017)
+        // and cross-eye volumetric fog/lighting temporal integration in StereoSBS: Frostbite's HBAO
+        // temporal table (0x14405A368[viewIdx*0x270]+0x260) is allocated per-rebuild for the active
+        // view count without bounds checks in 0x1415E8930, causing erratic left-eye-only AO shadow
+        // shifts on Quest/SteamVR while spatial per-eye HBAO and per-eye Root0/Root1 TAA stay clean.
+        q.allow_temporal_ao = false;
+        q.allow_temporal_volumetrics = false;
         // Exact 1:1 native eye resolution: skip 2-pass LanczosSeparable to save fullscreen passes.
         if (cfg.sbs_native_rt && std::fabs(cfg.sbs_res_scale - 1.0f) < 1e-3f) {
             q.resample_mode = engine::offsets::kResampleLinear;
@@ -158,6 +163,7 @@ engine::VrQualityConfig build_vr_quality_config(xr::RenderMode mode, const confi
                                  : engine::parse_aa_mode(cfg.sbs_aa_mode);
         q.enable_hbao = cfg.vr_hbao;
         q.allow_temporal_ao = cfg.mono_taa;
+        q.allow_temporal_volumetrics = cfg.mono_taa;
         if (cfg.sbs_native_rt) {
             q.resample_mode = engine::offsets::kResampleLinear;
         }
@@ -165,6 +171,7 @@ engine::VrQualityConfig build_vr_quality_config(xr::RenderMode mode, const confi
         q.aa_mode = engine::offsets::kAaModeFxaaHigh;
         q.enable_hbao = false;
         q.allow_temporal_ao = false;
+        q.allow_temporal_volumetrics = false;
         q.enable_shadow_culling = false;
     }
     return q;
@@ -209,6 +216,11 @@ void switch_mode(xr::RenderMode next_mode) {
         if (!syms.resolved || !syms.render_view_update_fn || !syms.build_world_views_fn ||
             !syms.wvd_push_back_fn || !syms.game_renderer_ptr) {
             log::write("core: %s refused, required Frostbite symbols were not resolved",
+                       mode_name(next_mode));
+            return;
+        }
+        if (!g_core_hooks_installed.load(std::memory_order_acquire)) {
+            log::write("core: %s refused, core VR engine hooks were not installed (staying in Theater)",
                        mode_name(next_mode));
             return;
         }
@@ -377,6 +389,10 @@ const char* menu_mode_label(xr::RenderMode m) {
     return "Theater";
 }
 
+std::mutex g_save_thread_mutex;
+std::thread g_save_thread;
+std::atomic<bool> g_bb_fmt_dirty{false};
+
 // Persists In-VR menu edits automatically when the menu closes (off the render thread = 0 ms hitch).
 void save_after_menu_close() {
     const bool open = g_vr_menu.is_open();
@@ -389,11 +405,15 @@ void save_after_menu_close() {
         std::lock_guard<std::mutex> lock(g_cfg_mutex);
         snap = g_weapon_offsets.for_saving(g_cfg);
     }
-    std::thread([snap, path = g_ini_path] {
+    std::lock_guard<std::mutex> tlock(g_save_thread_mutex);
+    if (g_save_thread.joinable()) {
+        g_save_thread.join();
+    }
+    g_save_thread = std::thread([snap, path = g_ini_path] {
         static std::mutex busy;
         std::lock_guard<std::mutex> lock(busy);
         log::write("menu: closed, settings saved -> %s", config::save(path, snap) ? "OK" : "FAILED");
-    }).detach();
+    });
 }
 
 void apply_vr_menu_action(const xr::VrMenuAction& act, uint64_t now_ms) {
@@ -682,6 +702,37 @@ void apply_vr_menu_action(const xr::VrMenuAction& act, uint64_t now_ms) {
             g_xr.set_height_offset_m(h);
             break;
         }
+        case xr::VrMenuItemId::Force1pHeroes: {
+            bool en = true;
+            {
+                std::lock_guard<std::mutex> lock(g_cfg_mutex);
+                g_cfg.vr_force_1p_heroes = !g_cfg.vr_force_1p_heroes;
+                en = g_cfg.vr_force_1p_heroes;
+            }
+            hooks::set_force_1p_heroes(en);
+            log::write("menu: vr_force_1p_heroes -> %d", en ? 1 : 0);
+            break;
+        }
+        case xr::VrMenuItemId::Hero1pFwd:
+        case xr::VrMenuItemId::Hero1pUp: {
+            float fwd = 0.13f;
+            float up = 0.02f;
+            {
+                std::lock_guard<std::mutex> lock(g_cfg_mutex);
+                if (act.item == xr::VrMenuItemId::Hero1pFwd) {
+                    const float stepped = std::round((g_cfg.hero_1p_fwd_m + dir * 0.02f) * 50.0f) / 50.0f;
+                    g_cfg.hero_1p_fwd_m = std::clamp(stepped, -0.20f, 0.60f);
+                } else {
+                    const float stepped = std::round((g_cfg.hero_1p_up_m + dir * 0.02f) * 50.0f) / 50.0f;
+                    g_cfg.hero_1p_up_m = std::clamp(stepped, -0.30f, 0.50f);
+                }
+                fwd = g_cfg.hero_1p_fwd_m;
+                up = g_cfg.hero_1p_up_m;
+            }
+            hooks::set_hero_1p_offsets(fwd, up);
+            log::write("menu: hero_1p offsets -> fwd=%+.2fm up=%+.2fm", fwd, up);
+            break;
+        }
         case xr::VrMenuItemId::VrHud:
             trigger_toggle_hud("menu:VrHud");
             break;
@@ -724,6 +775,18 @@ void apply_vr_menu_action(const xr::VrMenuAction& act, uint64_t now_ms) {
             }
             g_xr.set_vr_reticle(ret_en);
             g_xr.set_reticle_style(style_i);
+            break;
+        }
+        case xr::VrMenuItemId::ReticleScale: {
+            float rs = 0.62f;
+            {
+                std::lock_guard<std::mutex> lock(g_cfg_mutex);
+                const float stepped = std::round((g_cfg.reticle_scale + dir * 0.05f) * 20.0f) / 20.0f;
+                g_cfg.reticle_scale = std::clamp(stepped, 0.15f, 2.00f);
+                rs = g_cfg.reticle_scale;
+            }
+            g_xr.set_reticle_scale(rs);
+            log::write("menu: reticle_scale -> %.2f", rs);
             break;
         }
         case xr::VrMenuItemId::MeleeGesture: {
@@ -843,7 +906,7 @@ std::string handle_pipe_command(const std::string& raw_cmd) {
         return "pong";
     }
     if (verb == "help") {
-        return "Commands: ping | status | vr_menu [on|off|toggle] | save_config | vr_mode theater|sbs|stereo|mono | vr_quality balanced|ssaa|native4k|max | turn_mode smooth|snap | turn_speed_deg <30..360> | locomotion_mode head|hand | snap_turn_deg <15..90> | horizon_lock on|off | thumbrest_dpad on|off | weapon_smoothing <0..3> | grip_offset <r> <u> <f> | fire_from_gun on|off | muzzle_offset <fwd> <up> <right> | comfort_vignette <0..0.85> | left_handed on|off|sticks | two_handed_grip on|off | height_offset <-0.6..0.6> | reticle_style crosshair|dot | vr_melee_gesture on|off | vr_cooling_gesture on|off | sbs_status | sky_status | sbs_res_scale <0.5..2.0> | sbs_aa_mode smaa|taa|fxaa|none | vr_hbao on|off | vr_local_reflections on|off | vr_shadow_culling on|off | vr_resample_mode lanczos|bicubic_sharp|bicubic|linear | vr_taa_sharpness <0..2> | vr_lod_scale <0.5..4.0> | vr_mip_bias <-1.5..1.0> | vr_anisotropy <-1|0..16> | sbs_native_rt on|off | sbs_fov asym|sym | vr_hud on|off | vr_hud_scale <0.4..2.0> | vr_hud_opacity <0.2..1.0> | vr_hud_depth <0.8..10.0> | vr_hud_mask on|off | vr_weapon_6dof on|off | vr_weapon_y_offset <-0.40..0.20> | haptic_scale <0..1> | haptic_test | controller_shortcuts on|off | vr_reticle on|off | reticle_scale <0.25..2.0> | reticle_depth <1..100> | auto_first_person on|off | toggle_1p | aim_mode head|hand|off|status | hand_pitch <-45..45> | head_aim on|off|status|sign <ys> <ps> | vr_sharpen <0..1> | vr_res_scale <0.5..2.0> | mono_taa on|off | vr_delay <0..2> | stereo_phase | stereo_delay <0..2> | stereo_fov sym|asym | vr_scale <0.25..1.0> | world_scale <0.25..4.0> | ipd_scale <0.0..2.0> | fb_symbols | fb_typeinfo | fb_status | fb_shadows [...] | fb_vtable | fb_scan_rv | fb_rv_trace | fb_vr_clean on|off | fb_fov <deg> | fb_res_scale <0.5..2.0> | fb_ui on|off | dump [path] | peek <hex> <len> | scan <sec> <aob> | recenter | theater on|off | theater size <w> <d>";
+        return "Commands: ping | status | vr_menu [on|off|toggle] | save_config | vr_mode theater|sbs|stereo|mono | vr_quality balanced|ssaa|native4k|max | turn_mode smooth|snap | turn_speed_deg <30..360> | locomotion_mode head|hand | snap_turn_deg <15..90> | horizon_lock on|off | thumbrest_dpad on|off | weapon_smoothing <0..3> | grip_offset <r> <u> <f> | fire_from_gun on|off | muzzle_offset <fwd> <up> <right> | vr_force_1p_heroes on|off | hero_1p_offset <fwd> <up> | comfort_vignette <0..0.85> | left_handed on|off|sticks | two_handed_grip on|off | height_offset <-0.6..0.6> | reticle_style crosshair|dot | vr_melee_gesture on|off | vr_cooling_gesture on|off | sbs_status | sky_status | sbs_res_scale <0.5..2.0> | sbs_aa_mode smaa|taa|fxaa|none | vr_hbao on|off | vr_local_reflections on|off | vr_shadow_culling on|off | vr_resample_mode lanczos|bicubic_sharp|bicubic|linear | vr_taa_sharpness <0..2> | vr_lod_scale <0.5..4.0> | vr_mip_bias <-1.5..1.0> | vr_anisotropy <-1|0..16> | sbs_native_rt on|off | sbs_fov asym|sym | vr_hud on|off | vr_hud_scale <0.4..2.0> | vr_hud_opacity <0.2..1.0> | vr_hud_depth <0.8..10.0> | vr_hud_mask on|off | vr_weapon_6dof on|off | vr_weapon_y_offset <-0.40..0.20> | haptic_scale <0..1> | haptic_test | controller_shortcuts on|off | vr_reticle on|off | reticle_scale <0.15..2.0> | reticle_depth <1..100> | auto_first_person on|off | toggle_1p | aim_mode head|hand|off|status | hand_pitch <-45..45> | head_aim on|off|status|sign <ys> <ps> | vr_sharpen <0..1> | vr_res_scale <0.5..2.0> | mono_taa on|off | vr_delay <0..2> | stereo_phase | stereo_delay <0..2> | stereo_fov sym|asym | vr_scale <0.25..1.0> | world_scale <0.25..4.0> | ipd_scale <0.0..2.0> | fb_symbols | fb_typeinfo | fb_status | fb_shadows [...] | fb_vtable | fb_scan_rv | fb_rv_trace | fb_vr_clean on|off | fb_fov <deg> | fb_res_scale <0.5..2.0> | fb_ui on|off | dump [path] | peek <hex> <len> | scan <sec> <aob> | recenter | theater on|off | theater size <w> <d>";
     }
     if (verb == "vr_menu") {
         std::string arg;
@@ -1669,8 +1732,8 @@ std::string handle_pipe_command(const std::string& raw_cmd) {
     }
     if (verb == "reticle_scale") {
         float s = 0.62f;
-        if (!(iss >> s)) return "ERROR usage: reticle_scale <0.25..2.0>";
-        const float clamped = std::clamp(s, 0.25f, 2.0f);
+        if (!(iss >> s)) return "ERROR usage: reticle_scale <0.15..2.0>";
+        const float clamped = std::clamp(s, 0.15f, 2.0f);
         {
             std::lock_guard<std::mutex> lock(g_cfg_mutex);
             g_cfg.reticle_scale = clamped;
@@ -1706,6 +1769,37 @@ std::string handle_pipe_command(const std::string& raw_cmd) {
         }
         std::ostringstream o;
         o << "OK auto_first_person=" << (en ? 1 : 0);
+        return o.str();
+    }
+    if (verb == "vr_force_1p_heroes") {
+        std::string arg;
+        iss >> arg;
+        if (arg != "on" && arg != "off" && arg != "1" && arg != "0") {
+            return "ERROR usage: vr_force_1p_heroes on|off";
+        }
+        const bool en = (arg == "on" || arg == "1");
+        {
+            std::lock_guard<std::mutex> lock(g_cfg_mutex);
+            g_cfg.vr_force_1p_heroes = en;
+        }
+        hooks::set_force_1p_heroes(en);
+        std::ostringstream o;
+        o << "OK vr_force_1p_heroes=" << (en ? 1 : 0) << " hits=" << hooks::get_hero_1p_hits();
+        return o.str();
+    }
+    if (verb == "hero_1p_offset") {
+        float fwd = 0.13f, up = 0.02f;
+        if (!(iss >> fwd >> up)) return "ERROR usage: hero_1p_offset <fwd_m> <up_m>";
+        const float cf = std::clamp(fwd, -0.20f, 0.60f);
+        const float cu = std::clamp(up, -0.30f, 0.50f);
+        {
+            std::lock_guard<std::mutex> lock(g_cfg_mutex);
+            g_cfg.hero_1p_fwd_m = cf;
+            g_cfg.hero_1p_up_m = cu;
+        }
+        hooks::set_hero_1p_offsets(cf, cu);
+        std::ostringstream o;
+        o << "OK hero_1p_offset=(" << cf << "," << cu << ")";
         return o.str();
     }
     if (verb == "toggle_1p") {
@@ -1814,8 +1908,12 @@ std::string handle_pipe_command(const std::string& raw_cmd) {
           << " ti_fields=" << flds.resolved_field_count
           << " sbs_hits=" << hooks::get_stereo_sbs_hits()
           << " cam_hits=" << hooks::get_camera_hook_hits()
+          << " h1p=" << hooks::get_hero_1p_hits() << "/" << hooks::get_hero_1p_raw_calls()
+          << " hero1p=" << (cfg_copy.vr_force_1p_heroes ? 1 : 0)
+          << "(" << cfg_copy.hero_1p_fwd_m << "," << cfg_copy.hero_1p_up_m << ")"
           << " aim_mode=" << cfg_copy.aim_mode
           << " head_aim=" << (aim_st.live ? 1 : (aim_st.active ? 2 : 0))
+          << " gaim=" << (aim_st.gameplay_active ? 1 : 0)
           << " hand_pitch=" << cfg_copy.hand_pitch_offset_deg
           << " rhand=" << (xr_st.right_hand_valid ? 1 : 0)
           << " aim_hits=" << aim_st.hits
@@ -2257,12 +2355,16 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
             }
         }
     }
+    const bool h1p_now = hooks::is_hero_1p_active_recently(now_ms);
+    const bool h1p_body_fb = h1p_now && hooks::is_hero_3p_body_fallback_active();
     hooks::muzzle::set_settings({
         cfg_copy.fire_from_gun,
         cfg_copy.muzzle_right_m,
         cfg_copy.muzzle_up_m,
         cfg_copy.muzzle_forward_m,
         cfg_copy.world_scale,
+        h1p_now && !h1p_body_fb,
+        h1p_body_fb,
     });
     hooks::muzzle::on_tick(mode != xr::RenderMode::Theater && hooks::get_head_aim_state().live);
 
@@ -2277,6 +2379,10 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
     }
     const xr::RenderMode effective_mode =
         (mode == xr::RenderMode::Theater && !cfg_copy.theater) ? xr::RenderMode::Theater : mode;
+
+    if (g_bb_fmt_dirty.exchange(false, std::memory_order_acq_rel)) {
+        g_xr.sync_backbuffer_format(sc);
+    }
 
     ID3D11Texture2D* native_eye_ptrs[2]{nullptr, nullptr};
     ID3D11Texture2D* native_depth_ptrs[2]{nullptr, nullptr};
@@ -2322,6 +2428,8 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
             } else {
                 hooks::set_native_eye_render_targets({});
             }
+        } else {
+            hooks::set_native_eye_render_targets({});
         }
     } else {
         hooks::set_native_eye_render_targets({});
@@ -2332,9 +2440,10 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
 
     if (mode != xr::RenderMode::Theater) {
         const hooks::HeadAimState aim_st = hooks::get_head_aim_state();
+        const bool aim_any_live = aim_st.live || aim_st.gameplay_active;
         const bool had_cam_state = g_logged_cam_state.load(std::memory_order_relaxed);
         if (had_cam_state &&
-            (aim_st.respawn_count != g_prev_respawn_count || (aim_st.live && !g_prev_aim_live))) {
+            (aim_st.respawn_count != g_prev_respawn_count || (aim_any_live && !g_prev_aim_live))) {
             hooks::notify_sbs_respawn();
             g_xr.recenter_horizontal();
             g_shortcuts.reset();
@@ -2342,18 +2451,18 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
             g_menu_stick_dpad.reset();
             g_main_menu_esc.reset();
         }
-        if (had_cam_state && !aim_st.live && g_prev_aim_live) {
+        if (had_cam_state && !aim_any_live && g_prev_aim_live) {
             g_shortcuts.reset();
             g_stick_dpad.reset();
             g_menu_stick_dpad.reset();
             g_main_menu_esc.reset();
         }
-        if (!had_cam_state || aim_st.live != g_prev_aim_live) {
-            log::write("core: gameplay state aim_live=%d respawns=%llu",
-                       aim_st.live ? 1 : 0,
+        if (!had_cam_state || aim_any_live != g_prev_aim_live) {
+            log::write("core: gameplay state aim_live=%d gaim=%d respawns=%llu",
+                       aim_st.live ? 1 : 0, aim_st.gameplay_active ? 1 : 0,
                        static_cast<unsigned long long>(aim_st.respawn_count));
         }
-        g_prev_aim_live = aim_st.live;
+        g_prev_aim_live = aim_any_live;
         g_prev_respawn_count = aim_st.respawn_count;
         g_logged_cam_state.store(true, std::memory_order_relaxed);
 
@@ -2367,7 +2476,7 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                 (mode == xr::RenderMode::StereoSBS || mode == xr::RenderMode::Mono6DOF)
                     ? (" | " + hooks::format_aim_sync() + " | " + hooks::format_turning() + " | " + hooks::format_sbs_status() + " | " + hooks::format_sky_status())
                     : std::string();
-            log::write("core: perf[%s] fps=%.1f frame=%.2fms (game=%.2f wait=%.2f blit=%.2f end=%.2f dxgi=%.2f) max=%.1fms(g=%.1f) spikes(>16=%u,>25=%u) period=%.2fms q=%u(drop=%llu miss=%llu) eye=%ux%u aa=%s hbao=%d hudQ=%d depthL=%d aim_live=%d cstate=%s focus=%d in(xi=%llu xb=%llu:0x%04X xr=%d/%llu m=%d cur=%d)%s",
+            log::write("core: perf[%s] fps=%.1f frame=%.2fms (game=%.2f wait=%.2f blit=%.2f end=%.2f dxgi=%.2f) max=%.1fms(g=%.1f) spikes(>16=%u,>25=%u) period=%.2fms q=%u(drop=%llu miss=%llu) eye=%ux%u aa=%s hbao=%d hudQ=%d depthL=%d aim_live=%d gaim=%d h1p=%llu/%llu cstate=%s focus=%d in(xi=%llu xb=%llu:0x%04X xr=%d/%llu m=%d cur=%d)%s",
                        mode_name(mode), xr_st.avg_fps, xr_st.avg_frame_ms,
                        xr_st.avg_game_ms, xr_st.avg_wait_ms, xr_st.avg_blit_ms, xr_st.avg_end_ms,
                        hooks::get_avg_dxgi_present_ms(),
@@ -2382,6 +2491,9 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                        xr_st.native_hud_quad ? 1 : 0,
                        xr_st.depth_layer_active ? 1 : 0,
                        aim_st.live ? 1 : 0,
+                       aim_st.gameplay_active ? 1 : 0,
+                       static_cast<unsigned long long>(hooks::get_hero_1p_hits()),
+                       static_cast<unsigned long long>(hooks::get_hero_1p_raw_calls()),
                        engine::client_state_name(engine::get_client_state()),
                        hooks::is_game_window_focused() ? 1 : 0,
                        static_cast<unsigned long long>(hooks::get_xinput_poll_count()),
@@ -2438,8 +2550,11 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
     }
 
     float base_tf_pre[16]{};
-    const bool have_cam_pre = hooks::get_base_game_transform(base_tf_pre);
-    const bool in_menu_diorama_pre = have_cam_pre && (base_tf_pre[13] < -500.0f);
+    math::Vec3 obs_cam_pre{};
+    const bool have_base_pre = hooks::get_base_game_transform(base_tf_pre);
+    const bool have_cam_pre = have_base_pre || hooks::get_observed_main_camera_pos(obs_cam_pre);
+    const float cam_y_pre = have_base_pre ? base_tf_pre[13] : obs_cam_pre.y;
+    const bool in_menu_diorama_pre = have_cam_pre && (cam_y_pre < -500.0f);
     if (mode != xr::RenderMode::Theater && in_menu_diorama_pre && !g_prev_in_menu_diorama) {
         g_xr.recenter();
         log::write("core: entered Main Menu diorama -> auto-recentered VR view");
@@ -2448,6 +2563,36 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
     const bool in_game_menu_pre = g_prev_menu_nav_active || hooks::is_game_cursor_visible() || in_menu_diorama_pre;
     (void)ui_visible;
 
+    // Detect pre-rendered 2D Campaign cutscenes / fullscreen 2D movies when Frostbite stops
+    // submitting 3D world views while in StereoSBS / Mono6DOF, and present them cleanly as
+    // an opaque VR Theater Quad without tearing down native eye RTs or losing gameplay HUD.
+    static uint64_t g_last_world_hits = 0;
+    static uint32_t g_stale_world_frames = 0;
+    static bool g_in_auto_2d_cutscene = false;
+    const uint64_t cur_world_hits = hooks::get_stereo_sbs_hits();
+    const hooks::HeadAimState aim_pre = hooks::get_head_aim_state();
+    const bool aim_live_pre = aim_pre.live || aim_pre.gameplay_active;
+    if (effective_mode == xr::RenderMode::Theater) {
+        g_last_world_hits = cur_world_hits;
+        g_stale_world_frames = 0;
+    } else if (cur_world_hits != g_last_world_hits) {
+        g_last_world_hits = cur_world_hits;
+        g_stale_world_frames = 0;
+    } else if (g_stale_world_frames < 1000u) {
+        ++g_stale_world_frames;
+    }
+    const bool auto_2d_cutscene = xr::should_use_auto_2d_cutscene(
+        effective_mode, g_stale_world_frames, aim_live_pre, in_menu_diorama_pre);
+    if (auto_2d_cutscene != g_in_auto_2d_cutscene) {
+        g_in_auto_2d_cutscene = auto_2d_cutscene;
+        if (auto_2d_cutscene) {
+            log::write("core: auto 2D cutscene Theater quad ENGAGED (stale_world=%u aim_live=%d)",
+                       g_stale_world_frames, aim_live_pre ? 1 : 0);
+        } else {
+            log::write("core: auto 2D cutscene ended -> resumed %s", mode_name(effective_mode));
+        }
+    }
+
     xr::ControllerState ctrl{};
     if (g_xr.tick_frame(sc, dev, ctx, effective_mode,
                         cfg_copy.theater_width_m, cfg_copy.theater_distance_m, cfg_copy.theater_height_m,
@@ -2455,7 +2600,7 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                         pass_native_eyes ? native_eye_ptrs : nullptr, true,
                         pass_native_depth ? native_depth_ptrs : nullptr,
                         depth_near_m, depth_far_m, depth_rev_z, in_menu_diorama_pre,
-                        eye_color.src_is_pq, in_game_menu_pre)) {
+                        eye_color.src_is_pq, in_game_menu_pre, auto_2d_cutscene)) {
         const uint16_t dpad_press = g_stick_dpad.process(
             ctrl, cfg_copy.thumbrest_dpad && !g_vr_menu.is_open(),
             cfg_copy.left_handed && cfg_copy.left_handed_swap_sticks);
@@ -2479,14 +2624,16 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
         }
         g_prev_raw_dpad_down = raw_dpad_down;
         if (sc_res.emit_menu_start_pulse && !g_vr_menu.is_open()) {
+            const hooks::HeadAimState aim_menu_chk = hooks::get_head_aim_state();
+            const bool any_aim_live = aim_menu_chk.live || aim_menu_chk.gameplay_active;
             const bool in_frontend_or_diorama =
-                !hooks::get_head_aim_state().live && (in_menu_diorama_pre || !g_had_gameplay_this_level);
+                !any_aim_live && (in_menu_diorama_pre || !g_had_gameplay_this_level);
             if (in_frontend_or_diorama) {
                 hooks::send_escape_key_pulse();
                 log::write("core: main menu controller Menu tap -> ESC pulse (opens Quit/Back dialog)");
             } else {
                 hooks::pulse_virtual_buttons(XINPUT_GAMEPAD_START, 140);
-                if (!hooks::get_head_aim_state().live) {
+                if (!any_aim_live) {
                     g_menu_nav.notify_menu_opened(now_ms);
                 }
             }
@@ -2570,7 +2717,10 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                 }
             }
             const hooks::HeadAimState aim_st = hooks::get_head_aim_state();
-            if (aim_st.live) {
+            // gameplay_aim_live tracks live on-foot infantry/hero gameplay even in Theater mode
+            // or aim_mode=off so MenuNavigationDetector immediately releases the Left Stick!
+            const bool gameplay_aim_live = aim_st.live || aim_st.gameplay_active;
+            if (gameplay_aim_live) {
                 g_had_gameplay_this_level = true;
             }
             const bool in_vr_gameplay = (mode != xr::RenderMode::Theater && aim_st.live);
@@ -2668,19 +2818,22 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
 
             // Menu Left-Stick -> digital D-Pad routing (fixes post-match Victory / End-of-Round
             // and sub-menu navigation on VR controllers without a physical D-Pad while staying
-            // 100% off during on-foot infantry gameplay and Starfighter/Vehicle flight).
+            // 100% off during on-foot infantry/hero gameplay and Starfighter/Vehicle flight —
+            // in BOTH VR modes and Theater mode).
             float base_tf[16]{};
-            const bool have_cam = hooks::get_base_game_transform(base_tf);
-            const bool in_menu_diorama = have_cam && (base_tf[13] < -500.0f);
-            const math::Vec3 cam_pos = have_cam
+            math::Vec3 obs_cam{};
+            const bool have_base = hooks::get_base_game_transform(base_tf);
+            const bool have_cam = have_base || hooks::get_observed_main_camera_pos(obs_cam);
+            const math::Vec3 cam_pos = have_base
                 ? math::Vec3{base_tf[12], base_tf[13], base_tf[14]}
-                : math::Vec3{};
+                : (have_cam ? obs_cam : math::Vec3{});
+            const bool in_menu_diorama = have_cam && (cam_pos.y < -500.0f);
             const bool cursor_vis = hooks::is_game_cursor_visible();
             // Trigger-only signal (NEVER right stick, which users touch in 3D menus / defeat screens!).
             const bool vehicle_trigger_active =
                 ctrl.active && (ctrl.left_trigger > 0.50f || ctrl.right_trigger > 0.50f);
             const bool in_game_menu = g_menu_nav.update(
-                aim_st.live, cursor_vis, in_menu_diorama, have_cam, cam_pos, now_ms, vehicle_trigger_active);
+                gameplay_aim_live, cursor_vis, in_menu_diorama, have_cam, cam_pos, now_ms, vehicle_trigger_active);
             if (in_game_menu != g_prev_menu_nav_active) {
                 g_prev_menu_nav_active = in_game_menu;
                 if (in_game_menu) {
@@ -2691,10 +2844,11 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                     g_logged_menu_dpad_this_level = false;
                     g_logged_menu_btn_this_level = false;
                 }
-                log::write("core: menu stick->dpad %s (why=%s aim_live=%d cursor=%d diorama=%d focus=%d xi=%llu)",
+                log::write("core: menu stick->dpad %s (why=%s aim_live=%d gaim=%d cursor=%d diorama=%d cam=%d focus=%d xi=%llu)",
                            in_game_menu ? "ENGAGED" : "released",
                            g_menu_nav.last_reason(),
-                           aim_st.live ? 1 : 0, cursor_vis ? 1 : 0, in_menu_diorama ? 1 : 0,
+                           aim_st.live ? 1 : 0, aim_st.gameplay_active ? 1 : 0,
+                           cursor_vis ? 1 : 0, in_menu_diorama ? 1 : 0, have_cam ? 1 : 0,
                            hooks::is_game_window_focused() ? 1 : 0,
                            static_cast<unsigned long long>(hooks::get_xinput_poll_count()));
             }
@@ -2715,7 +2869,7 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
             // keeps DiceUIInputManager in Mouse-Hover mode (no PadFocus). Park an idle (>=800ms) cursor
             // once per menu entry to client (2,2) proactively — BEFORE gamepad input arrives — with its
             // synthetic WM_MOUSEMOVE suppressed so Frostbite never sees a fake mouse move.
-            if (in_game_menu && !aim_st.live && !g_parked_cursor_this_level &&
+            if (in_game_menu && !gameplay_aim_live && !g_parked_cursor_this_level &&
                 hooks::park_cursor_for_gamepad_menu(now_ms)) {
                 g_parked_cursor_this_level = true;
                 log::write("core: parked idle cursor to corner for gamepad menu focus (cstate=%s xi=%llu)",
@@ -2737,7 +2891,7 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                            cursor_vis ? 1 : 0,
                            static_cast<unsigned long long>(hooks::get_xinput_poll_count()));
             }
-            if (in_game_menu && !aim_st.live && ctrl.active &&
+            if (in_game_menu && !gameplay_aim_live && ctrl.active &&
                 (ctrl.a || ctrl.b || ctrl.x || ctrl.y) && !g_logged_menu_btn_this_level) {
                 g_logged_menu_btn_this_level = true;
                 log::write("core: menu first button a=%d b=%d x=%d y=%d focus=%d cur=%d xi=%llu",
@@ -2746,7 +2900,7 @@ void on_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx)
                            cursor_vis ? 1 : 0,
                            static_cast<unsigned long long>(hooks::get_xinput_poll_count()));
             }
-            const bool in_frontend_or_diorama = !aim_st.live && (in_menu_diorama || !g_had_gameplay_this_level);
+            const bool in_frontend_or_diorama = !gameplay_aim_live && (in_menu_diorama || !g_had_gameplay_this_level);
             if (g_main_menu_esc.update(in_frontend_or_diorama && in_game_menu && ctrl.active,
                                        ctrl.b, ctrl.menu, now_ms)) {
                 hooks::send_escape_key_pulse();
@@ -2768,13 +2922,18 @@ void on_post_present(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext*
         return;
     }
     auto* orig_world_rtv = static_cast<ID3D11RenderTargetView*>(hooks::acquire_orig_world_d3d_rtv());
-    g_xr.clear_backbuffer_for_hud(sc, dev, ctx, orig_world_rtv);
+    auto* orig_world_tex = static_cast<ID3D11Texture2D*>(hooks::acquire_orig_world_d3d_tex());
+    g_xr.clear_backbuffer_for_hud(sc, dev, ctx, orig_world_rtv, orig_world_tex);
+    if (orig_world_tex != nullptr) {
+        orig_world_tex->Release();
+    }
     if (orig_world_rtv != nullptr) {
         orig_world_rtv->Release();
     }
 }
 
 void on_resize(IDXGISwapChain* /*sc*/, UINT w, UINT h) {
+    g_bb_fmt_dirty.store(true, std::memory_order_release);
     hooks::clear_orig_world_d3d_rtv();
     hooks::set_native_eye_render_targets({});
     engine::release_native_eye_targets();
@@ -2805,9 +2964,15 @@ void disarm_vr_hooks_for_shutdown() {
     hooks::set_sky_projective_fix_active(false);
     hooks::set_camera_override_active(false);
     hooks::set_head_aim_active(false);
-    hooks::muzzle::on_tick(false);
+    hooks::muzzle::shutdown();
     hooks::set_native_eye_render_targets({});
     hooks::clear_orig_world_d3d_rtv();
+    {
+        std::lock_guard<std::mutex> tlock(g_save_thread_mutex);
+        if (g_save_thread.joinable()) {
+            g_save_thread.join();
+        }
+    }
 }
 
 void on_window_closing(unsigned int msg) {
@@ -2853,6 +3018,8 @@ void start() {
     g_xr.set_vr_hud_mask_center(loaded.vr_hud_mask_center);
     hooks::set_weapon_6dof_enabled(loaded.vr_weapon_6dof);
     hooks::set_weapon_y_offset(loaded.vr_weapon_y_offset);
+    hooks::set_force_1p_heroes(loaded.vr_force_1p_heroes);
+    hooks::set_hero_1p_offsets(loaded.hero_1p_fwd_m, loaded.hero_1p_up_m);
     hooks::set_horizon_lock(loaded.horizon_lock);
     hooks::set_max_turn_speed(loaded.turn_speed_deg);
     g_xr.set_weapon_smoothing(loaded.weapon_smoothing);
@@ -2883,12 +3050,13 @@ void start() {
                loaded.world_scale, loaded.ipd_scale, loaded.culling_fov,
                loaded.vr_delay, loaded.stereo_delay, loaded.stereo_asym_fov ? "asym" : "sym");
 
-    log::write("config: horizon_lock=%d locomotion=%s thumbrest_dpad=%d turn_speed=%.0f weapon_smoothing=%d lrefl=%d shcull=%d grip=(%.2f,%.2f,%.2f) fire_from_gun=%d muzzle=(%.2f,%.2f,%.2f) weapons=%zu",
+    log::write("config: horizon_lock=%d locomotion=%s thumbrest_dpad=%d turn_speed=%.0f weapon_smoothing=%d lrefl=%d shcull=%d grip=(%.2f,%.2f,%.2f) fire_from_gun=%d muzzle=(%.2f,%.2f,%.2f) hero1p=%d(%+.2f,%+.2f) weapons=%zu",
                loaded.horizon_lock ? 1 : 0, loaded.locomotion_mode.c_str(),
                loaded.thumbrest_dpad ? 1 : 0, loaded.turn_speed_deg, loaded.weapon_smoothing,
                loaded.vr_local_reflections ? 1 : 0, loaded.vr_shadow_culling ? 1 : 0,
                loaded.grip_right_m, loaded.grip_up_m, loaded.grip_forward_m,
                loaded.fire_from_gun ? 1 : 0, loaded.muzzle_forward_m, loaded.muzzle_up_m, loaded.muzzle_right_m,
+               loaded.vr_force_1p_heroes ? 1 : 0, loaded.hero_1p_fwd_m, loaded.hero_1p_up_m,
                loaded.weapons.size());
 
     if (!loaded.enabled) {
@@ -2924,6 +3092,23 @@ void start() {
         return;
     }
 
+    // Reserve two 64 KB MEM_RESERVE holes within +-512 MB of the main executable right at t=0s
+    // before Frostbite's boot heap arenas can fill MinHook's +-1 GB trampoline search window.
+    // Released immediately before MH_CreateHook so MinHook allocates its 63-slot block cleanly.
+    mem::TrampolineHoleGuard trampoline_holes;
+    {
+        const mem::ModuleInfo early_mod = mem::get_main_module_info();
+        if (early_mod.base != 0) {
+            const uintptr_t origin = early_mod.base + 0x01000000ull;
+            const size_t n = trampoline_holes.reserve_near(origin, 2u, 0x20000000ull);
+            log::write("core: reserved %zu MinHook trampoline hole(s) near 0x%llX (h0=0x%llX h1=0x%llX)",
+                       n,
+                       static_cast<unsigned long long>(origin),
+                       static_cast<unsigned long long>(trampoline_holes.address(0)),
+                       static_cast<unsigned long long>(trampoline_holes.address(1)));
+        }
+    }
+
     // Hook Windows XInput DLLs immediately (before any sleep) so SWBF2's one-shot startup
     // XInputGetState(0) / XInputGetCapabilities(0) probe always sees virtual gamepad slot 0.
     hooks::install_xinput_hook();
@@ -2941,25 +3126,33 @@ void start() {
 
     g_xr.set_head_aim_query([]() {
         const hooks::HeadAimState st = hooks::get_head_aim_state();
+        const bool h1p = hooks::is_hero_1p_active_recently();
         float lock_yaw = st.applied_yaw;
         float lock_pitch = st.applied_pitch;
         if (st.live && hooks::get_camera_comfort_aim_lock(lock_yaw, lock_pitch)) {
             // Freeze applied aim offset during locked death/orbit camera so Frostbite's continuing
             // AimAssist ticks never subtract head movement (preserves full 1:1 6DOF HMD looking).
-            return xr::HeadAimTracking{true, lock_yaw, lock_pitch, false, false};
+            return xr::HeadAimTracking{true, lock_yaw, lock_pitch, false, false, h1p};
         }
-        return xr::HeadAimTracking{st.live, st.applied_yaw, st.applied_pitch, st.is_hand, st.hand_tracked};
+        return xr::HeadAimTracking{st.live, st.applied_yaw, st.applied_pitch, st.is_hand, st.hand_tracked, h1p};
     });
     g_xr.set_muzzle_origin_query(hooks::muzzle::get_active_muzzle_offset);
 
     hooks::install_present_hook(on_present, on_resize, on_post_present, on_window_closing);
 
     // Dynamic AOB + Frostbite TypeInfo symbol discovery (build-independent)
+    const uint64_t t_res0 = GetTickCount64();
     const bool syms_ok = engine::resolve_symbols();
-    log::write("core: engine::resolve_symbols() -> %s | %s",
+    const uint64_t t_res_ms = GetTickCount64() - t_res0;
+    log::write("core: engine::resolve_symbols() -> %s (%llums) | %s",
                syms_ok ? "OK" : "PARTIAL/FAILED",
+               static_cast<unsigned long long>(t_res_ms),
                engine::format_symbols_summary().c_str());
     log::write("core: %s", engine::dump_typeinfo_summary().c_str());
+
+    // Release reserved 64 KB hole(s) right before Frostbite MH_CreateHook installation so MinHook
+    // grabs its 4 KB (63-slot) trampoline block inside +-512 MB of .text without racing Frostbite's heap.
+    trampoline_holes.release_all();
 
     // Protect Frostbite's cached DX11 shader-bind commands against freed-wrapper crashes
     // (d3d11.dll+0x16800E) during level unload, menu transitions, and game exit.
@@ -2967,8 +3160,13 @@ void start() {
     hooks::install_client_state_hook();
 
     if (syms_ok) {
-        hooks::install_camera_hook(provide_camera_pose);
-        hooks::install_stereo_sbs_hook(provide_stereo_pair);
+        const bool cam_ok = hooks::install_camera_hook(provide_camera_pose);
+        const bool sbs_ok = hooks::install_stereo_sbs_hook(provide_stereo_pair);
+        g_core_hooks_installed.store(cam_ok && sbs_ok, std::memory_order_release);
+        if (!cam_ok || !sbs_ok) {
+            log::write("core: WARNING core VR hooks incomplete (cam=%d sbs=%d) - StereoSBS/Mono6DOF disabled for safety",
+                       cam_ok ? 1 : 0, sbs_ok ? 1 : 0);
+        }
         hooks::set_weapon_6dof_provider([](const xr::HeadAimTracking* matched_aim,
                                            xr::WeaponHandPose& out_hand,
                                            float& out_world_scale) {
@@ -3037,7 +3235,6 @@ void notify_process_detach(bool process_terminating) {
     }
     // Explicit FreeLibrary (outside process termination): safe to stop threads, OpenXR, and hooks.
     disarm_vr_hooks_for_shutdown();
-    hooks::muzzle::stop();
     control::stop_pipe_server();
     g_xr.shutdown();
     hooks::remove_client_state_hook();

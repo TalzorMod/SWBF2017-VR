@@ -1,10 +1,10 @@
-# SWBF2017-VR (`v1.0.0`) — von **TalzorMod**
+# SWBF2017-VR (`v1.0.1`) — von **TalzorMod**
 
 **Nativer DirectX-11-OpenXR-PCVR-Mod für *Star Wars Battlefront II (2017)***
 
 > [English README](README.md) · Projekt von **[TalzorMod](https://github.com/TalzorMod)**
 
-SWBF2017-VR ist ein eigenständiger `dinput8.dll`-Proxy-Mod für **echtes natives Stereo-3D-VR**, **6DOF-Hand-Aiming mit getrackten 1P-Blastern & Fire From Gun**, **Zweihand-Waffenstabilisierung**, **Pro-Auge-TAA & 3D-PBR-Reflexionen**, **projektiven Himmels-/Wolken-Fix**, **native OpenXR-Quad-HUD- & Depth-Reprojection-Layer**, **Controller-Haptik** und ein **In-VR-Schnellmenü mit 36 Einstellungen** über **OpenXR** — komplett ohne VorpX, ohne externes Programm und ohne zusätzliche Laufzeitbibliotheken.
+SWBF2017-VR ist ein eigenständiger `dinput8.dll`-Proxy-Mod für **echtes natives Stereo-3D-VR**, **6DOF-Hand-Aiming mit getrackten 1P-Blastern & Fire From Gun**, **eingebaute 1st-Person-Helden, -Schurken & -Verstärkungen mit 2-Bone-IK-Armen und 90-Hz-6DOF-Lichtschwertern**, **Zweihand-Waffenstabilisierung**, **Pro-Auge-TAA & 3D-PBR-Reflexionen**, **projektiven Himmels-/Wolken-Fix**, **automatische 2D-Kampagnen-Cutscenes im Theater-Quad**, **native OpenXR-Quad-HUD- & Depth-Reprojection-Layer**, **Controller-Haptik** und ein **In-VR-Schnellmenü mit 40 Einstellungen** über **OpenXR** — komplett ohne externes Wrapper-Tool, ohne Injector und ohne zusätzliche Laufzeitbibliotheken.
 
 > **WICHTIG — NUR OFFLINE (SOFORT-ACTION, ARCADE & KAMPAGNE)**
 > Dieser Mod ist ausschließlich für **Offline-Einzelspielermodi** (Sofort-Action / Instant Action, Arcade und Einzelspieler-Kampagne) bestimmt. Ein integrierter Offline-Safety-Guard blockiert Online-/Multiplayer-Startparameter. **Entferne `dinput8.dll`, bevor du online spielst.**
@@ -16,20 +16,25 @@ SWBF2017-VR ist ein eigenständiger `dinput8.dll`-Proxy-Mod für **echtes native
 
 ## Features
 
-- **Build-unabhängige Frostbite-3-Auflösung**: Erkennt **28 eindeutige `.text`-AOB-Signaturen** sowie Frostbite-`TypeInfo`/`FieldInfo`-Reflektion dynamisch zur Laufzeit — ohne starre PE-Timestamp-Sperre (kompatibel mit Steam-, EA-App- und Epic-Builds).
+- **Build-unabhängige Frostbite-3-Auflösung**: Erkennt **48 eindeutige `.text`-AOB-Signaturen** (mit gecachtem Sektions-Scan & früher MinHook-Trampolin-Reservierung) sowie Frostbite-`TypeInfo`/`FieldInfo`-Reflektion dynamisch zur Laufzeit — ohne starre PE-Timestamp-Sperre (kompatibel mit Steam-, EA-App- und Epic-Builds).
 - **Echtes natives Stereo-3D (`StereoSBS`) & 6DOF-Mono (`Mono6DOF`)**: Hooked `WorldRenderModule::setupViews` für native Frostbite-Pro-Auge-D3D11-Rendertargets (inkl. proportionalem Auto-Clamp auf Frostbites 4096-px-Limit für Ultra-High-Res-HMDs wie Pimax Crystal / Super), asymmetrisches OpenXR-FOV, exakte IPD, Zero-Copy-Direct-SRV-Blit und frame-synchrones Kamera-Tracking.
-- **Frostbite-Bildqualität, HDR & native OpenXR-Layer**:
-  - Unabhängiges **Pro-Auge-TAA (`sbs_aa_mode = taa`)**, **stereo-sicheres HBAO**, **3D-Welt-PBR-Reflexionen** (ohne SSR-Artefakte), **Pro-Auge-Shadow-Culling**, **LOD `1,75`**, **Textur-Mip-Bias `-0,60`**, **16× AF** und **TPDF-Dithering** (kein 8-Bit-Banding in dunklen Korridoren).
+- **Frostbite-Bildqualität, Volumetrics, HDR & native OpenXR-Layer**:
+  - Unabhängiges **Pro-Auge-TAA (`sbs_aa_mode = taa`)**, **stereo-sicheres Pro-Auge-HBAO**, **artefaktfreie Außen-Volumetrics** (behebt blockige Froxel-Geister auf Kashyyyk/Felucia/Tatooine ohne HBAO-Verlust), **deaktiviertes Transparent-DoF** für gestochen scharfes Laub, **3D-Welt-PBR-Reflexionen** (ohne SSR-Artefakte), **Pro-Auge-Shadow-Culling**, **LOD `1,75`**, **Textur-Mip-Bias `-0,60`**, **16× AF** und **TPDF-Dithering**.
+  - **Automatische 2D-Kampagnen-Cutscenes im Theater-Quad**: Erkennt vorgerenderte 2D-Kampagnen-Videos automatisch und stellt sie 100 % opak direkt vor deiner Blickrichtung dar — mit nahtlosem Rücksprung in echtes `StereoSBS`/`Mono6DOF`, sobald das 3D-Gameplay fortsetzt.
   - **Vollständige SDR- & HDR10-Pipeline (`ST.2084 PQ` / `scRGB`)**: Erkennt Frostbites aktiven Ausgabefarbraum automatisch und nutzt Khronos-PBR-Neutral-Tonemapping — inklusive **VR Display Keep-Awake**, damit der Windows-Monitor-Standby im VR-Betrieb niemals HDR abbricht.
   - **Native OpenXR `XrCompositionLayerQuad` & `XR_KHR_composition_layer_depth`**: Gestochen scharfes Single-Pass-HUD/Menü und Tiefen-Reprojection (Reversed-Z → OpenXR-Depth).
+- **Eingebaute 1st-Person-Helden, -Schurken & -Verstärkungen (`vr_force_1p_heroes = 1`)**:
+  - **Augenzentrierte native 1P-Kamera**: Hooked `SoldierThirdPersonCamera::computeTransform` & `SoldierCameraComponent::fillThirdPersonSimState`, entfernt den Schulterversatz dynamisch und setzt dich direkt in die Augen von Helden, Schurken und 3P-Verstärkungen (Klon-Kommandos, Lufttruppen, Todestruppen usw.) — mit automatischer `0,12 m` Head-Clip-Near-Plane und Live-Tuning (**Hero 1P Fwd / Up**) im F8-Menü.
+  - **2-Bone-IK-Heldenarme & GPU-Cloth-Fallback**: Zeigt echten Oberarm, Unterarm, Hand und Finger des Helden fest an deinem 6DOF-VR-Blaster oder Lichtschwert (inkl. nativem GPU-Skinning-Fallback für Stoffjacken/-roben wie Han Solo und Imperator Palpatine), während Kopf, Haare, Helm und Umhang sauber aus beiden VR-Augen ausgeblendet bleiben (Schatten bleiben erhalten).
+  - **90-Hz-6DOF-Lichtschwert- & Emitter-Tracking**: Kontinuierliche 6DOF-Segment-Interpolation koppelt Lichtschwertgriffe (`EmitterMesh`) und Klingen/Crossguards (`EmitterGraph`, inkl. Darth Vader, Luke Skywalker, Kylo Rens 3-Klingen-Crossguard, Darth Mauls Doppelklinge und Yoda) millimetergenau mit 90+ Hz an die VR-Hand — mit automatischer Freigabe beim Lichtschwertwurf! *(Hinweis: In `v1.0.1` ist Ein-Arm-6DOF aktiv; echte Zwei-Hand-IK für Dual-Wield-/4-Arm-Einheiten wie Palpatines linke Machtblitze, General Grievous und ARC-Truppler ist für `v1.0.2` geplant.)*
 - **Projektiver Himmels-, Wolken- & Nebel-Fix**: Korrigiert Frostbites `BuildSkyQuad`, den `PhysicalSky::AerialPersp`-Compute-Shader und das `ScreenQuadEyeVec`-Fullscreen-Dreieck für asymmetrische VR-Linsen ohne Verzerrung oder Wolken-Disparität.
 - **6DOF-Hand-Aiming (`aim_mode = hand` Standard) & Fire From Gun (`F11` / `Menu + X`)**:
   - **Hand 6DOF (Cyan-Fadenkreuz)**: Unabhängiges Zielen mit dem VR-Controller inkl. echtem 3D-Blaster-&-Arm-Tracking (`ModelRenderCache::draw`), geschwindigkeitsadaptivem Hand-Smoothing (`PoseSmoother`), live einstellbaren Griff-/Mündungs-Offsets und automatischer **Pro-Waffe-Speicherung** in `swbf2vr.ini`.
-  - **Fire From Gun (`fire_from_gun = 1`)**: Schüsse starten direkt an der 3D-Waffenmündung statt aus dem Auge — inklusive exakt auf die Mündung ausgerichtetem 3D-Stereo-Fadenkreuz für präzises Hüftfeuer und Nahkampf.
+  - **Fire From Gun (`fire_from_gun = 1`)**: Schüsse starten direkt an der 3D-Waffenmündung statt aus dem Auge (abgestimmt für 1P-Truppler und 1P-Blaster-Helden) — inklusive exakt auf die Mündung ausgerichtetem 3D-Stereo-Fadenkreuz.
   - **Head-Aim (Gold-Fadenkreuz)**: Zielen per Kopfbewegung für entspanntes Spielen im Sitzen oder mit Gamepad.
   - **Zweihand-Griff („Virtual Stock“)**: Stützhand-Grip vor dem Blaster (`10–65 cm`) stabilisiert die Waffenachse mit Haptik-Feedback.
   - **Head-Oriented Locomotion (`locomotion_mode = head`) & Turn-Speed-Cap (`180°/s`)**: Bewege dich immer in Blickrichtung auch beim Zielen zur Seite, mit gleichmäßiger Drehgeschwindigkeit und **Horizon Lock** zu Fuß (Raumjäger & Fahrzeuge bleiben komplett frei).
-- **In-VR-Schnellmenü (`F8` / `Menu + R3`)**: Schwebendes 3D-Menü mit Live-FPS/Auflösung, **36 Live-Einstellungen** (inkl. **HUD Scale**, **HUD Opacity** `20 %–100 %`, Griff-/Mündungs-Offsets, Pro-Waffe-Profilen und sicherem **Quit Game**) sowie automatischem Speichern in **`swbf2vr.ini`** beim Schließen.
+- **In-VR-Schnellmenü (`F8` / `Menu + R3`)**: Schwebendes 3D-Menü mit Live-FPS/Auflösung, **40 Live-Einstellungen** (inkl. **Hero/3P -> 1P**, **Hero 1P Fwd/Up**, **HUD Scale**, **HUD Opacity** `20 %–100 %`, **Reticle Scale** `15 %–200 %`, Griff-/Mündungs-Offsets, Pro-Waffe-Profilen und sicherem **Quit Game**) sowie automatischem Speichern in **`swbf2vr.ini`** beim Schließen.
 - **VR-Komfort, Stabilität & Multi-Headset**:
   - **Death-/Ragdoll-Komfort-Stabilisator** (kein Schwindel beim Hinfallen oder bei der Orbit-Kamera), **Wall-Peek-Tether** (kein Durch-Wände-Schauen), **Snap-Turn** (`15°–90°`) oder **Smooth-Turn**, **Komfort-Vignette**, **Linkshänder-Modus**, **Höhenoffset** (`-0,60 m` bis `+0,60 m`), **Nahkampf- & Kühl-Geste** sowie OpenXR-Haptik.
   - **DX11 Direct-COM Shader Pinning & Guard**: Verhindert Frostbites Stale-Shader-Abstürze bei Levelwechseln, Siegbildschirmen und beim Beenden — inklusive lock-freiem Process-Exit und automatischer OpenXR-Reconnect-Erholung.
@@ -93,6 +98,8 @@ Einfach `dinput8.dll` (und optional `swbf2vr.ini`, `swbf2vr.log`, `swbf2vr_crash
 .\tools\pipe.ps1 sbs_status
 .\tools\pipe.ps1 sky_status
 .\tools\pipe.ps1 vr_hud_opacity 0.6
+.\tools\pipe.ps1 vr_force_1p_heroes on
+.\tools\pipe.ps1 hero_1p_offset 0.13 0.02
 ```
 
 ---

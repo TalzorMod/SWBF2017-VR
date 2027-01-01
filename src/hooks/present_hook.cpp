@@ -1434,12 +1434,14 @@ bool install_dx11_shader_guards() {
             return;
         }
         void* tgt = reinterpret_cast<void*>(va);
-        if (MH_CreateHook(tgt, detour, reinterpret_cast<void**>(&orig_out)) == MH_OK &&
-            MH_EnableHook(tgt) == MH_OK) {
+        const MH_STATUS st_c = MH_CreateHook(tgt, detour, reinterpret_cast<void**>(&orig_out));
+        const MH_STATUS st_e = (st_c == MH_OK) ? MH_EnableHook(tgt) : st_c;
+        if (st_c == MH_OK && st_e == MH_OK) {
             tgt_out = tgt;
             ++hooked;
         } else {
-            log::write("dx11_guard: MinHook failed for %s at %p", label, tgt);
+            log::write("dx11_guard: MinHook failed for %s at %p (create=%s enable=%s)",
+                       label, tgt, MH_StatusToString(st_c), MH_StatusToString(st_e));
         }
     };
 
@@ -1481,6 +1483,15 @@ bool install_dx11_shader_guards() {
     }
 
     if (hooked > 0 || emit_pinned || compile_pin_guarded) {
+        if (emit_pinned) {
+            // Pin our own proxy DLL in-process so Frostbite's cached Dx11StateTransitionBlock
+            // direct shader command pointers can never dangle even if FreeLibrary is called.
+            HMODULE pinned_self = nullptr;
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&install_dx11_shader_guards),
+                &pinned_self);
+        }
         g_shader_guards_installed = true;
         log::write("dx11_guard: installed %d command guard(s) + direct COM shader pinning=%d + compile_pin_guard=%d (d3d11=0x%llX..0x%llX)",
                    hooked,
@@ -1523,10 +1534,12 @@ bool install_client_state_hook() {
         return false;
     }
     void* tgt = reinterpret_cast<void*>(sym.client_enter_state_fn);
-    if (MH_CreateHook(tgt, reinterpret_cast<void*>(&detour_client_enter_state),
-                      reinterpret_cast<void**>(&g_orig_client_enter_state)) != MH_OK ||
-        MH_EnableHook(tgt) != MH_OK) {
-        log::write("client_state_hook: MinHook failed at %p", tgt);
+    const MH_STATUS st_c = MH_CreateHook(tgt, reinterpret_cast<void*>(&detour_client_enter_state),
+                                         reinterpret_cast<void**>(&g_orig_client_enter_state));
+    const MH_STATUS st_e = (st_c == MH_OK) ? MH_EnableHook(tgt) : st_c;
+    if (st_c != MH_OK || st_e != MH_OK) {
+        log::write("client_state_hook: MinHook failed at %p (create=%s enable=%s)",
+                   tgt, MH_StatusToString(st_c), MH_StatusToString(st_e));
         return false;
     }
     g_client_enter_state_target = tgt;

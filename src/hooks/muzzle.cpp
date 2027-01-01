@@ -7,7 +7,9 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -42,6 +44,16 @@ std::atomic<bool> g_started{false};
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_aim_live{false};
 std::atomic<uint64_t> g_level_gen{0};
+std::mutex g_wake_mutex;
+std::condition_variable g_wake_cv;
+std::thread g_worker;
+
+bool wait_interruptible_ms(uint32_t ms) {
+    std::unique_lock<std::mutex> lock(g_wake_mutex);
+    return !g_wake_cv.wait_for(lock, std::chrono::milliseconds(ms), []() {
+        return g_stop.load(std::memory_order_acquire);
+    });
+}
 uint64_t g_applied = 0;
 std::string g_weapon;
 bool g_weapon_known = false;
@@ -147,7 +159,7 @@ void worker() {
         for (size_t i = 0; i < std::min<size_t>(to.size(), 4); ++i) {
             for (uintptr_t back = 0; back <= 0x400; back += 8) aiming.push_back(to[i] - back);
         }
-        auto links = fd::find_values(where, aiming, 400, true, throttle_ms);
+        auto links = fd::find_values(where, aiming, 400, true, throttle_ms, &g_stop);
         std::erase_if(links, [&](const fd::Hit& h) {  // Links inside the aiming object itself
             return !fd::weapon_beside(*types, h.at) &&
                    std::any_of(to.begin(), to.end(), [&](uintptr_t a) { return h.at + 0x400 > a && h.at < a + 0x400; });
@@ -157,7 +169,7 @@ void worker() {
 
     uint64_t last_rebind_ms = 0;
     for (; !g_stop.load(std::memory_order_acquire);) {
-        Sleep(250);
+        if (!wait_interruptible_ms(250u)) break;
         if (g_stop.load(std::memory_order_acquire)) break;
         const uint64_t cur_level_gen = g_level_gen.load(std::memory_order_acquire);
         if (cur_level_gen != scanned_level_gen) {
@@ -222,7 +234,8 @@ void worker() {
             size_t total = 0;
             const auto heap = fd::heap_spans();
             for (const auto& s : heap) total += s.size;
-            const auto hits = fd::find_values(heap, want, 20000, true, 1u);
+            const auto hits = fd::find_values(heap, want, 20000, true, 1u, &g_stop);
+            if (g_stop.load(std::memory_order_acquire)) break;
             std::vector<uintptr_t> found;
             size_t rejected = 0;
             const size_t group = std::max<size_t>(1, layout.vtables.size() / 4);
@@ -250,7 +263,7 @@ void worker() {
             }
             // Real objects stay put; leftovers on stacks or in freed memory soon change.
             const size_t first_look = found.size();
-            Sleep(250);
+            if (!wait_interruptible_ms(250u)) break;
             std::erase_if(found, [&](uintptr_t hidden) {
                 const uintptr_t o = fd::show(hidden);
                 uintptr_t v = 0;
@@ -390,17 +403,18 @@ void worker() {
         std::vector<fd::Span> seeds;
         // The link sits near the end of a large weapon object, so look mostly before it.
         for (const fd::Hit& h : carried) seeds.push_back({h.at - 0x5000, 0x5400});
-        auto reached = fd::reach_targets(seeds, all, 4, 60000);
+        auto reached = fd::reach_targets(seeds, all, 4, 60000, &g_stop);
         const bool fallback = reached.empty();
-        if (fallback) {  // No weapon links in this state: search outwards from AimSim (aimer-0x3B0) & aimer instead
+        if (fallback && !g_stop.load(std::memory_order_acquire)) {  // No weapon links in this state: search outwards from AimSim (aimer-0x3B0) & aimer instead
             seeds.clear();
             if (aimer > fd::kAimAssistOffsetInAimSim) {
                 seeds.push_back({fd::hide(aimer - fd::kAimAssistOffsetInAimSim), 0x600});
             }
             seeds.push_back({fd::hide(aimer), 0x400});
             for (size_t i = 0; i < std::min<size_t>(holders.size(), 8); ++i) seeds.push_back({holders[i] - 0x200, 0x600});
-            reached = fd::reach_targets(seeds, all, 4, 60000);
+            reached = fd::reach_targets(seeds, all, 4, 60000, &g_stop);
         }
+        if (g_stop.load(std::memory_order_acquire)) break;
         const int first = reached.empty() ? -1 : reached.front().depth;
         std::vector<uintptr_t> mine = last_mine;  // Keep earlier finds, so the pick never flickers
         const bool many = fallback || reached.size() > 40;
@@ -436,7 +450,7 @@ void start(const std::filesystem::path& report_path, PoseProvider provider) {
         g_report_path = report_path;
         g_provider = std::move(provider);
     }
-    std::thread(worker).detach();
+    g_worker = std::thread(worker);
 }
 
 void stop() {
@@ -444,9 +458,22 @@ void stop() {
     g_aim_live.store(false, std::memory_order_release);
 }
 
+void shutdown() {
+    stop();
+    g_wake_cv.notify_all();
+    if (g_worker.joinable()) {
+        g_worker.join();
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    restore_locked();
+    g_started.store(false, std::memory_order_release);
+}
+
 void set_settings(const Settings& s) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (s.enabled != g_settings.enabled) restore_locked();
+    const bool was_active = g_settings.enabled && !g_settings.suppress_non_blaster_hero;
+    const bool now_active = s.enabled && !s.suppress_non_blaster_hero;
+    if (was_active != now_active) restore_locked();
     g_settings = s;
 }
 
@@ -460,15 +487,20 @@ void on_aim_update(uintptr_t aimer, float aim_yaw, float aim_pitch, bool hand_ai
             return;
         }
         if (g_aimer == 0) g_weapon_lost_ms = GetTickCount64();
-        if (g_aimer != aimer) set_weapon_known_locked(false);
+        if (g_aimer != aimer) {
+            restore_locked();
+            g_mine.clear();
+            set_weapon_known_locked(false);
+        }
         g_aimer = aimer;
-        if (!g_settings.enabled || g_mine.empty()) return;
+        if (!g_settings.enabled || g_settings.suppress_non_blaster_hero || g_mine.empty()) return;
         provider = g_provider;
         cfg = g_settings;
     }
     math::FirstPersonWeaponDelta delta{};
     if (!provider || !provider(aim_yaw, aim_pitch, delta) || !delta.apply_hand_6dof) return;
-    const math::Vec3 m = math::compute_muzzle_in_aim_space(delta, cfg.right_m, cfg.up_m, cfg.forward_m, cfg.world_scale);
+    const math::Vec3 m = math::compute_muzzle_in_aim_space(
+        delta, cfg.right_m, cfg.up_m, cfg.forward_m, cfg.world_scale, cfg.hero_1p_blaster);
     if (!std::isfinite(m.x) || !std::isfinite(m.y) || !std::isfinite(m.z) || std::hypot(m.x, m.y, m.z) > 3.0f) return;
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -521,9 +553,10 @@ void on_aim_update(uintptr_t aimer, float aim_yaw, float aim_pitch, bool hand_ai
 
 void on_drawn(const math::FirstPersonWeaponDelta& delta, float world_scale) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_settings.enabled || !g_have_point || !g_any_patched || !delta.apply_hand_6dof) return;
+    if (!g_settings.enabled || g_settings.suppress_non_blaster_hero || !g_have_point || !g_any_patched || !delta.apply_hand_6dof) return;
     const math::Vec3 p = to_tracking(
-        delta, math::compute_muzzle_in_aim_space(delta, g_settings.right_m, g_settings.up_m, g_settings.forward_m, world_scale));
+        delta, math::compute_muzzle_in_aim_space(delta, g_settings.right_m, g_settings.up_m, g_settings.forward_m,
+                                                 world_scale, g_settings.hero_1p_blaster));
     g_drawn_point = p;
     g_have_drawn_point = true;
     const float gap = std::hypot(p.x - g_point.x, p.y - g_point.y, p.z - g_point.z);

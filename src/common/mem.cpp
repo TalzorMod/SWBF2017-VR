@@ -8,11 +8,47 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace swbf2vr::mem {
 
 namespace {
+
+struct CachedSectionImage {
+    uintptr_t base_va = 0;
+    std::vector<uint8_t> bytes;
+};
+
+std::mutex g_scan_cache_mutex;
+int g_scan_cache_depth = 0;
+ModuleInfo g_cached_mod{};
+std::unordered_map<std::string, CachedSectionImage> g_cached_sections;
+
+bool is_common_x64_byte(uint8_t b) {
+    switch (b) {
+        case 0x00:
+        case 0xFF:
+        case 0x48:
+        case 0x4C:
+        case 0x8B:
+        case 0x89:
+        case 0x24:
+        case 0xCC:
+        case 0x90:
+        case 0x41:
+        case 0x83:
+        case 0xEC:
+        case 0x53:
+        case 0x55:
+        case 0x56:
+        case 0x57:
+            return true;
+        default:
+            return false;
+    }
+}
 
 int hex_nibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -93,10 +129,24 @@ std::vector<size_t> scan_buffer_parsed(const uint8_t* data,
         return hits;
     }
 
-    // Anchor on the first non-wildcard byte for fast memchr skipping.
-    size_t anchor_idx = 0;
-    while (anchor_idx < pat.size() && pat[anchor_idx].wildcard) {
-        ++anchor_idx;
+    // Anchor on the first uncommon non-wildcard byte for fast memchr skipping
+    // (avoids anchoring on ubiquitous 0x48 REX.W / 0x00 / 0x8B prefixes in x64 .text).
+    size_t anchor_idx = pat.size();
+    size_t first_non_wild = pat.size();
+    for (size_t k = 0; k < pat.size(); ++k) {
+        if (pat[k].wildcard) {
+            continue;
+        }
+        if (first_non_wild == pat.size()) {
+            first_non_wild = k;
+        }
+        if (!is_common_x64_byte(pat[k].value)) {
+            anchor_idx = k;
+            break;
+        }
+    }
+    if (anchor_idx == pat.size()) {
+        anchor_idx = first_non_wild;
     }
 
     const size_t limit = size - pat.size();
@@ -241,6 +291,28 @@ std::vector<size_t> aob_scan_all(const uint8_t* data,
 
 namespace {
 
+std::vector<uint8_t> read_section_bytes_full(const ModuleInfo& mod, const SectionInfo& sec) {
+    std::vector<uint8_t> buf(sec.virtual_size, 0);
+    size_t off = 0;
+    while (off < sec.virtual_size) {
+        const uintptr_t addr = mod.base + sec.virtual_address + off;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) {
+            off += 4096;
+            continue;
+        }
+        const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const size_t step = std::min<size_t>(
+            sec.virtual_size - off,
+            (region_end > addr) ? static_cast<size_t>(region_end - addr) : 4096u);
+        if (mbi.State == MEM_COMMIT && is_readable_protect(mbi.Protect)) {
+            safe_read(addr, buf.data() + off, step);
+        }
+        off += std::max<size_t>(step, 1u);
+    }
+    return buf;
+}
+
 std::vector<uintptr_t> scan_section_range_internal(const ModuleInfo& mod,
                                                    const SectionInfo& sec,
                                                    const std::vector<PatternByte>& pat,
@@ -248,6 +320,28 @@ std::vector<uintptr_t> scan_section_range_internal(const ModuleInfo& mod,
     std::vector<uintptr_t> out;
     if (sec.virtual_size == 0 || pat.size() > sec.virtual_size) {
         return out;
+    }
+
+    // Fast path when SectionScanCacheScope is active: scan the cached in-memory section image once.
+    {
+        std::lock_guard<std::mutex> lock(g_scan_cache_mutex);
+        if (g_scan_cache_depth > 0) {
+            const std::string key = sec.name + "@" + std::to_string(sec.virtual_address);
+            auto it = g_cached_sections.find(key);
+            if (it == g_cached_sections.end()) {
+                CachedSectionImage img{};
+                img.base_va = mod.base + sec.virtual_address;
+                img.bytes = read_section_bytes_full(mod, sec);
+                it = g_cached_sections.emplace(key, std::move(img)).first;
+            }
+            const auto& img = it->second;
+            const auto local_hits = scan_buffer_parsed(img.bytes.data(), img.bytes.size(), pat, max_hits);
+            out.reserve(local_hits.size());
+            for (size_t pos : local_hits) {
+                out.push_back(img.base_va + pos);
+            }
+            return out;
+        }
     }
 
     constexpr size_t kChunk = 256 * 1024;
@@ -305,7 +399,16 @@ std::vector<uintptr_t> scan_section_internal(std::string_view section_name,
                                              std::string_view pattern,
                                              size_t max_hits) {
     std::vector<uintptr_t> out;
-    const ModuleInfo mod = get_main_module_info();
+    ModuleInfo mod{};
+    {
+        std::lock_guard<std::mutex> lock(g_scan_cache_mutex);
+        if (g_scan_cache_depth > 0 && g_cached_mod.base != 0) {
+            mod = g_cached_mod;
+        }
+    }
+    if (mod.base == 0) {
+        mod = get_main_module_info();
+    }
     std::vector<PatternByte> pat;
     if (!parse_aob(pattern, pat)) {
         return out;
@@ -343,6 +446,109 @@ std::vector<uintptr_t> scan_section_internal(std::string_view section_name,
 }
 
 }  // namespace
+
+SectionScanCacheScope::SectionScanCacheScope() {
+    std::lock_guard<std::mutex> lock(g_scan_cache_mutex);
+    if (g_scan_cache_depth == 0) {
+        g_cached_mod = get_main_module_info();
+        g_cached_sections.clear();
+    }
+    ++g_scan_cache_depth;
+}
+
+SectionScanCacheScope::~SectionScanCacheScope() {
+    std::lock_guard<std::mutex> lock(g_scan_cache_mutex);
+    if (g_scan_cache_depth > 0) {
+        --g_scan_cache_depth;
+        if (g_scan_cache_depth == 0) {
+            g_cached_sections.clear();
+            g_cached_mod = {};
+        }
+    }
+}
+
+TrampolineHoleGuard::~TrampolineHoleGuard() {
+    release_all();
+}
+
+size_t TrampolineHoleGuard::reserve_near(uintptr_t origin, size_t max_holes, uintptr_t max_range) {
+    release_all();
+    if (origin == 0 || max_holes == 0) {
+        return 0u;
+    }
+    const size_t limit_holes = std::min<size_t>(max_holes, holes_.size());
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = std::max<uintptr_t>(si.dwAllocationGranularity, 0x10000ull);
+    const uintptr_t app_min = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t app_max = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+    uintptr_t min_addr = (origin > max_range) ? (origin - max_range) : app_min;
+    if (min_addr < app_min) min_addr = app_min;
+    uintptr_t max_addr = (app_max > origin && (app_max - origin) > max_range) ? (origin + max_range) : app_max;
+    if (max_addr > gran) max_addr -= gran;
+
+    auto try_reserve = [&](uintptr_t addr) -> bool {
+        void* p = VirtualAlloc(reinterpret_cast<LPVOID>(addr), gran, MEM_RESERVE, PAGE_NOACCESS);
+        if (p != nullptr) {
+            holes_[count_++] = p;
+            return true;
+        }
+        return false;
+    };
+
+    // Pass 1: search downward from origin (preferring closest free 64 KB regions below image).
+    uintptr_t try_down = origin - (origin % gran);
+    while (count_ < limit_holes && try_down >= gran && try_down - gran >= min_addr) {
+        try_down -= gran;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(try_down), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        if (mbi.State == MEM_FREE) {
+            try_reserve(try_down);
+            continue;
+        }
+        const uintptr_t alloc_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+        if (alloc_base <= min_addr || alloc_base < gran) {
+            break;
+        }
+        try_down = alloc_base - (alloc_base % gran);
+    }
+
+    // Pass 2: search upward from origin if more holes are needed.
+    uintptr_t try_up = (origin - (origin % gran)) + gran;
+    while (count_ < limit_holes && try_up <= max_addr) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(try_up), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        if (mbi.State == MEM_FREE) {
+            if (try_reserve(try_up)) {
+                try_up += gran;
+                continue;
+            }
+        }
+        const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= try_up) {
+            break;
+        }
+        try_up = ((next + gran - 1u) / gran) * gran;
+    }
+
+    return count_;
+}
+
+void TrampolineHoleGuard::release_all() {
+    for (size_t i = 0; i < count_; ++i) {
+        if (holes_[i] != nullptr) {
+            VirtualFree(holes_[i], 0, MEM_RELEASE);
+            holes_[i] = nullptr;
+        }
+    }
+    count_ = 0u;
+}
 
 std::optional<uintptr_t> aob_scan_section(std::string_view section_name, std::string_view pattern) {
     auto hits = scan_section_internal(section_name, pattern, 1);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -8,6 +9,39 @@
 #include <vector>
 
 namespace swbf2vr::mem {
+
+// RAII scope that caches main-module PE section snapshots in RAM for the duration of startup
+// AOB discovery (eliminating dozens of redundant ReadProcessMemory full-section scans) and
+// frees all cached bytes immediately on scope exit.
+class SectionScanCacheScope {
+public:
+    SectionScanCacheScope();
+    ~SectionScanCacheScope();
+    SectionScanCacheScope(const SectionScanCacheScope&) = delete;
+    SectionScanCacheScope& operator=(const SectionScanCacheScope&) = delete;
+};
+
+// Reserves 64 KB MEM_RESERVE holes within +-512 MB of the main executable at t=0.0s before
+// Frostbite's boot heap arenas can fill MinHook's +-1 GB trampoline search window, then releases
+// them right before MH_CreateHook so MinHook immediately allocates its 63-slot trampoline block.
+class TrampolineHoleGuard {
+public:
+    TrampolineHoleGuard() = default;
+    ~TrampolineHoleGuard();
+    TrampolineHoleGuard(const TrampolineHoleGuard&) = delete;
+    TrampolineHoleGuard& operator=(const TrampolineHoleGuard&) = delete;
+
+    size_t reserve_near(uintptr_t origin, size_t max_holes = 2u, uintptr_t max_range = 0x20000000ull);
+    void release_all();
+    size_t count() const { return count_; }
+    uintptr_t address(size_t idx) const {
+        return idx < count_ ? reinterpret_cast<uintptr_t>(holes_[idx]) : 0u;
+    }
+
+private:
+    std::array<void*, 4> holes_{};
+    size_t count_ = 0u;
+};
 
 struct SectionInfo {
     std::string name;

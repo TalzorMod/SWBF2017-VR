@@ -36,7 +36,8 @@ bool inside(const std::vector<Span>& spans, uintptr_t a) {
 
 // Calls fn(address, bytes, size) over readable parts of the spans. `overlap` bytes repeat between chunks.
 template <typename Fn>
-void for_chunks(const std::vector<Span>& spans, size_t overlap, Fn&& fn, uint32_t throttle_ms = 0) {
+void for_chunks(const std::vector<Span>& spans, size_t overlap, Fn&& fn, uint32_t throttle_ms = 0,
+                const std::atomic<bool>* stop_flag = nullptr) {
     // Mapped rather than heap memory: heap_spans() skips it, so copies in here are never mistaken for the original.
     struct Buffer {
         HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kChunk, nullptr);
@@ -51,12 +52,15 @@ void for_chunks(const std::vector<Span>& spans, size_t overlap, Fn&& fn, uint32_
     size_t since_yield = 0;
     constexpr size_t kYieldStride = 16u * kChunk;  // Yield every 16 MB on throttled background heap scans
     for (const Span& s : spans) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
         for (size_t off = 0; off < s.size;) {
+            if (stop_flag && stop_flag->load(std::memory_order_acquire)) return;
             const size_t n = std::min(kChunk, s.size - off);
             if (mem::safe_read(s.base + off, buf.data(), n)) {
                 fn(s.base + off, buf.data(), n);
             } else {
                 for (size_t p = 0; p < n; p += 4096) {  // Skip only the pages that can't be read
+                    if (stop_flag && stop_flag->load(std::memory_order_acquire)) return;
                     const size_t m = std::min<size_t>(4096, n - p);
                     if (mem::safe_read(s.base + off + p, buf.data(), m)) fn(s.base + off + p, buf.data(), m);
                 }
@@ -65,6 +69,7 @@ void for_chunks(const std::vector<Span>& spans, size_t overlap, Fn&& fn, uint32_
                 since_yield += n;
                 if (since_yield >= kYieldStride) {
                     since_yield = 0;
+                    if (stop_flag && stop_flag->load(std::memory_order_acquire)) return;
                     Sleep(throttle_ms);
                 }
             }
@@ -362,7 +367,7 @@ std::vector<uintptr_t> aimer_holder_targets(uintptr_t aimer) {
 }
 
 std::vector<Hit> find_values(const std::vector<Span>& spans, const std::vector<uintptr_t>& values, size_t max_hits,
-                             bool hidden, uint32_t throttle_ms) {
+                             bool hidden, uint32_t throttle_ms, const std::atomic<bool>* stop_flag) {
     std::vector<Hit> out;
     if (values.empty()) return out;
     std::vector<uintptr_t> v = values;
@@ -379,7 +384,7 @@ std::vector<Hit> find_values(const std::vector<Span>& spans, const std::vector<u
             if (q - lo > range || out.size() >= max_hits) continue;
             if (std::binary_search(v.begin(), v.end(), q)) out.push_back({at + i + bias, q});
         }
-    }, throttle_ms);
+    }, throttle_ms, stop_flag);
     return out;
 }
 
@@ -504,7 +509,7 @@ bool is_plausible(const Shot& s) {
 }
 
 std::vector<Reached> reach_targets(const std::vector<Span>& seeds, const std::vector<uintptr_t>& targets,
-                                   int max_depth, size_t max_nodes) {
+                                   int max_depth, size_t max_nodes, const std::atomic<bool>* stop_flag) {
     constexpr size_t kObject = 0x400;
     std::vector<Reached> found;
     std::unordered_set<uintptr_t> seen;
@@ -513,9 +518,11 @@ std::vector<Reached> reach_targets(const std::vector<Span>& seeds, const std::ve
     size_t nodes = 0;
     int stop_after = max_depth;
     for (int depth = 1; depth <= stop_after && !level.empty() && nodes < max_nodes; ++depth) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
         std::vector<Span> next;
         for (const Span& s : level) {
             if (++nodes > max_nodes) break;
+            if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
             const uintptr_t end = show(s.base) + s.size;
             for (uintptr_t at = show(s.base) & ~uintptr_t{7}; at < end;) {
                 // One page at a time, so an unreadable neighbour doesn't hide the rest.

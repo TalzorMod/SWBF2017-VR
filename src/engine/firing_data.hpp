@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -65,7 +66,8 @@ struct Hit {
     uintptr_t value = 0;
 };
 std::vector<Hit> find_values(const std::vector<Span>& spans, const std::vector<uintptr_t>& values, size_t max_hits,
-                             bool hidden = false, uint32_t throttle_ms = 0);
+                             bool hidden = false, uint32_t throttle_ms = 0,
+                             const std::atomic<bool>* stop_flag = nullptr);
 std::vector<Span> heap_spans();
 
 bool read_shot(uintptr_t object, const Layout& layout, Shot& out);
@@ -78,7 +80,8 @@ struct Reached {
 // Follows pointers outwards from the seed ranges (hidden bases) and returns which `targets` (sorted, hidden) it reaches, nearest
 // first. Stops after the level behind the first one with a hit.
 std::vector<Reached> reach_targets(const std::vector<Span>& seeds, const std::vector<uintptr_t>& targets,
-                                   int max_depth, size_t max_nodes);
+                                   int max_depth, size_t max_nodes,
+                                   const std::atomic<bool>* stop_flag = nullptr);
 
 // Game data objects near the player's weapon, with the type and asset name the game gives them.
 struct Named {

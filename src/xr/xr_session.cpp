@@ -268,7 +268,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     }
 
     if (reticleEnable > 0.5) {
-        float r_scale = max(reticleScale, 0.2);
+        float r_scale = max(reticleScale, 0.12);
         float2 delta = float2((uv.x - reticleU) * reticleAspect, uv.y - reticleV) / r_scale;
         float r = length(delta);
         float fg = 0.0;
@@ -1146,6 +1146,8 @@ struct XrTheaterSession::Impl {
     uint32_t hud_copy_w = 0;
     uint32_t hud_copy_h = 0;
     DXGI_FORMAT hud_copy_fmt = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D* cached_orig_world_tex = nullptr;
+    ID3D11RenderTargetView* cached_orig_world_rtv = nullptr;
     std::atomic<uint32_t> hud_cleared_frames{0};
     std::atomic<uint32_t> orig_world_rtv_cleared_frames{0};
     std::atomic<bool> hud_active_last_frame{false};
@@ -1255,6 +1257,10 @@ struct XrTheaterSession::Impl {
     bool recenter_xz_pending = false;
     math::Vec3 anchor_pos{0.0f, 0.0f, 0.0f};
     float anchor_yaw = 0.0f;
+    bool prev_auto_2d_cutscene = false;
+    bool has_cutscene_anchor = false;
+    math::Vec3 cutscene_anchor_pos{0.0f, 0.0f, 0.0f};
+    float cutscene_anchor_yaw = 0.0f;
 
     bool head_valid = false;
     math::Vec3 head_pos{};
@@ -1652,17 +1658,21 @@ struct XrTheaterSession::Impl {
         hud_probe_last_logged_reason = nullptr;
     }
 
-    void reset_hud_probe_state() {
+    void reset_hud_probe_only() {
         probe_pending[0] = false;
         probe_pending[1] = false;
         probe_tick_counter = 0;
-        eye_probe_pending[0] = false;
-        eye_probe_pending[1] = false;
-        eye_probe_logged = 0;
         hud_probe_valid = false;
         hud_probe_last = BackbufferProbeResult{};
         hud_probe_logged_any = false;
         hud_probe_last_logged_reason = nullptr;
+    }
+
+    void reset_hud_probe_state() {
+        reset_hud_probe_only();
+        eye_probe_pending[0] = false;
+        eye_probe_pending[1] = false;
+        eye_probe_logged = 0;
     }
 
     void step_native_eye_probe(ID3D11Device* dev,
@@ -1793,6 +1803,8 @@ struct XrTheaterSession::Impl {
         if (hud_copy_srv_srgb) { hud_copy_srv_srgb->Release(); hud_copy_srv_srgb = nullptr; }
         if (hud_copy_srv_unorm) { hud_copy_srv_unorm->Release(); hud_copy_srv_unorm = nullptr; }
         if (hud_copy_tex) { hud_copy_tex->Release(); hud_copy_tex = nullptr; }
+        if (cached_orig_world_rtv) { cached_orig_world_rtv->Release(); cached_orig_world_rtv = nullptr; }
+        if (cached_orig_world_tex) { cached_orig_world_tex->Release(); cached_orig_world_tex = nullptr; }
         hud_copy_w = 0;
         hud_copy_h = 0;
         hud_copy_fmt = DXGI_FORMAT_UNKNOWN;
@@ -2486,6 +2498,24 @@ struct XrTheaterSession::Impl {
         logged_native_quad_layer = false;
         logged_depth_layer = false;
         logged_eye_size_clamp = false;
+        recenter_pending = true;
+        recenter_xz_pending = false;
+        prev_auto_2d_cutscene = false;
+        has_cutscene_anchor = false;
+        logged_hand_active[0] = false;
+        logged_hand_active[1] = false;
+        {
+            std::lock_guard<std::mutex> cl(cam_mutex);
+            cam_active = false;
+            cam_views_valid = false;
+            cam_hands_from_waiter = false;
+            cam_hands = HandSet{};
+            pending_frames.clear();
+            pending_stereo_pairs.clear();
+            next_cam_eye = 0;
+            has_last_acquired = false;
+            shot_valid = false;
+        }
         resync_requested.store(true, std::memory_order_relaxed);
     }
 
@@ -2757,7 +2787,7 @@ struct XrTheaterSession::Impl {
             cb->reticle_u = reticle_u;
             cb->reticle_v = reticle_v;
             cb->reticle_aspect = static_cast<float>(w) / static_cast<float>(std::max(1u, h));
-            cb->reticle_scale = std::clamp(reticle_scale_cfg.load(std::memory_order_relaxed), 0.25f, 2.0f);
+            cb->reticle_scale = std::clamp(reticle_scale_cfg.load(std::memory_order_relaxed), 0.15f, 2.0f);
             cb->reticle_mode = reticle_mode;
             cb->hud_enable = hud_on ? 1.0f : 0.0f;
             if (hud_on) {
@@ -3142,7 +3172,8 @@ bool XrTheaterSession::tick_frame(IDXGISwapChain* swap_chain,
                                   bool depth_reversed_z,
                                   bool in_menu_diorama,
                                   bool native_eye_is_pq,
-                                  bool in_game_menu) {
+                                  bool in_game_menu,
+                                  bool auto_2d_cutscene) {
     out_controllers = ControllerState{};
     if (!swap_chain || !device || !context) {
         return false;
@@ -3316,6 +3347,8 @@ bool XrTheaterSession::tick_frame(IDXGISwapChain* swap_chain,
             if (d.recenter_pending) {
                 d.anchor_pos = d.head_pos;
                 d.anchor_yaw = math::extract_yaw_rad(d.head_orient);
+                d.cutscene_anchor_pos = d.anchor_pos;
+                d.cutscene_anchor_yaw = d.anchor_yaw;
                 d.recenter_pending = false;
                 d.recenter_xz_pending = false;
                 log::write("xr: recentered anchor pos=(%.2f, %.2f, %.2f) yaw=%.2f rad",
@@ -3325,8 +3358,12 @@ bool XrTheaterSession::tick_frame(IDXGISwapChain* swap_chain,
                 d.anchor_pos.z = d.head_pos.z;
                 d.recenter_xz_pending = false;
             }
-            if (mode != RenderMode::Theater && d.query_head_aim().live) {
-                d.anchor_pos = tether_gameplay_anchor_xz(d.head_pos, d.anchor_pos, 0.07f);
+            if (mode != RenderMode::Theater) {
+                const HeadAimTracking aim_tether = d.query_head_aim();
+                if (aim_tether.live) {
+                    const float tether_r = aim_tether.hero_1p_active ? 0.04f : 0.07f;
+                    d.anchor_pos = tether_gameplay_anchor_xz(d.head_pos, d.anchor_pos, tether_r);
+                }
             }
         }
 
@@ -3401,29 +3438,44 @@ bool XrTheaterSession::tick_frame(IDXGISwapChain* swap_chain,
             const bool menu_ready = d.ensure_menu_texture(device, context, menu_w, menu_h);
             const float cur_vignette = d.vignette_strength_cfg.load(std::memory_order_relaxed);
 
-            if (mode == RenderMode::Theater) {
-                d.has_eye_image[0] = false;
-                d.has_eye_image[1] = false;
-                d.pose_locked_valid = false;
-                d.current_eye = 0;
+            if (mode == RenderMode::Theater || auto_2d_cutscene) {
                 d.hud_cleared_frames.store(0, std::memory_order_relaxed);
                 d.orig_world_rtv_cleared_frames.store(0, std::memory_order_relaxed);
                 d.hud_active_last_frame.store(false, std::memory_order_relaxed);
                 d.hud_clear_armed.store(false, std::memory_order_relaxed);
                 d.last_used_native_hud_quad.store(false, std::memory_order_relaxed);
                 d.last_used_depth_layer.store(false, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> cl(d.cam_mutex);
-                    d.cam_active = false;
-                    d.cam_mode = mode;
-                    d.pending_frames.clear();
-                    d.pending_stereo_pairs.clear();
-                    d.next_cam_eye = 0;
-                    d.has_last_acquired = false;
-                    d.shot_valid = false;
+                if (mode == RenderMode::Theater) {
+                    d.has_eye_image[0] = false;
+                    d.has_eye_image[1] = false;
+                    d.pose_locked_valid = false;
+                    d.current_eye = 0;
+                    {
+                        std::lock_guard<std::mutex> cl(d.cam_mutex);
+                        d.cam_active = false;
+                        d.cam_mode = mode;
+                        d.pending_frames.clear();
+                        d.pending_stereo_pairs.clear();
+                        d.next_cam_eye = 0;
+                        d.has_last_acquired = false;
+                        d.shot_valid = false;
+                    }
+                    d.release_direct_src_srvs();
+                    d.release_direct_depth_srvs();
+                } else {
+                    // Auto 2D cutscene / Bink video inside StereoSBS/Mono6DOF:
+                    // keep cam_active & native eye SRVs alive for instant resume when 3D returns.
+                    // Capture a cutscene-only facing anchor once on entry (leaving gameplay anchor_pos/yaw
+                    // untouched) and reset only the HUD probe (preserving eye_probe_logged so we avoid
+                    // 4 redundant GPU->CPU staging readbacks after every cutscene).
+                    if (!d.prev_auto_2d_cutscene) {
+                        d.reset_hud_probe_only();
+                        d.cutscene_anchor_pos = d.head_valid ? d.head_pos : d.anchor_pos;
+                        d.cutscene_anchor_yaw = d.head_valid ? math::extract_yaw_rad(d.head_orient) : d.anchor_yaw;
+                        d.has_cutscene_anchor = true;
+                    }
                 }
-                d.release_direct_src_srvs();
-                d.release_direct_depth_srvs();
+                d.prev_auto_2d_cutscene = (mode != RenderMode::Theater && auto_2d_cutscene);
                 MenuOverlayParams theater_menu{};
                 if (menu_ready) {
                     const float bb_aspect = static_cast<float>(bb_desc.Width) /
@@ -3466,9 +3518,15 @@ bool XrTheaterSession::tick_frame(IDXGISwapChain* swap_chain,
                             }
                         }
                     }
+                    const math::Vec3& quad_anchor_pos =
+                        (auto_2d_cutscene && mode != RenderMode::Theater && d.has_cutscene_anchor)
+                            ? d.cutscene_anchor_pos : d.anchor_pos;
+                    const float quad_anchor_yaw =
+                        (auto_2d_cutscene && mode != RenderMode::Theater && d.has_cutscene_anchor)
+                            ? d.cutscene_anchor_yaw : d.anchor_yaw;
                     math::Vec3 qpos{};
                     math::Quat qori{};
-                    math::compute_theater_quad_pose(d.anchor_pos, d.anchor_yaw,
+                    math::compute_theater_quad_pose(quad_anchor_pos, quad_anchor_yaw,
                                                     distance_m, height_m, qpos, qori);
                     const float aspect = static_cast<float>(d.quad_target.height) /
                                          static_cast<float>(std::max(1u, d.quad_target.width));
@@ -3485,6 +3543,8 @@ bool XrTheaterSession::tick_frame(IDXGISwapChain* swap_chain,
                     layer_mode = 1;
                 }
             } else {
+                d.prev_auto_2d_cutscene = false;
+                d.has_cutscene_anchor = false;
                 const uint32_t base_w = (d.rec_eye_w > 0) ? d.rec_eye_w : bb_desc.Width;
                 const uint32_t base_h = (d.rec_eye_h > 0) ? d.rec_eye_h : bb_desc.Height;
                 // Frostbite native eye RTs cap at 4096 px per side; proportionally clamp ultra-high-res HMDs
@@ -4825,7 +4885,7 @@ void XrTheaterSession::set_vr_reticle(bool enable) {
 
 void XrTheaterSession::set_reticle_scale(float scale) {
     Impl& d = ensure_impl();
-    const float clamped = std::clamp(scale, 0.25f, 2.0f);
+    const float clamped = std::clamp(scale, 0.15f, 2.0f);
     d.reticle_scale_cfg.store(clamped, std::memory_order_relaxed);
     log::write("xr: reticle_scale -> %.2f", clamped);
 }
@@ -4942,7 +5002,8 @@ void XrTheaterSession::set_haptic_rumble(float left_amp, float right_amp) {
 void XrTheaterSession::clear_backbuffer_for_hud(IDXGISwapChain* swap_chain,
                                                 ID3D11Device* device,
                                                 ID3D11DeviceContext* context,
-                                                ID3D11RenderTargetView* orig_world_rtv) {
+                                                ID3D11RenderTargetView* orig_world_rtv,
+                                                ID3D11Texture2D* orig_world_tex) {
     if (!impl_ || !swap_chain || !device || !context) {
         return;
     }
@@ -4972,17 +5033,65 @@ void XrTheaterSession::clear_backbuffer_for_hud(IDXGISwapChain* swap_chain,
         }
     }
 
-    // In HDR10_Float mode, Frostbite renders the 3D scene into GameRenderer/MainTexture/FrameGraph
-    // (orig_world_rtv) and composites MainTexture + 2D UI onto the DXGI backbuffer every frame.
-    // Clearing orig_world_rtv to (0,0,0,0) prevents the frozen last Theater 3D frame from overwriting
-    // the DXGI backbuffer every frame, unlocking transparent VR HUD and crisp 2D menus in headset.
-    if (orig_world_rtv != nullptr) {
+    // In HDR10_Float / SDR FrameGraph / scaled-resolution modes, Frostbite renders the 3D scene into
+    // GameRenderer/MainTexture/FrameGraph (WVD[0].outputColor may be null OR alias next_bb!) and
+    // GameRenderer::merge composites MainTexture + OverlayTexture onto the DXGI backbuffer every frame.
+    // Always clear the distinct offscreen MainTexture to (0,0,0,0) so a frozen Theater 3D frame never
+    // bleeds behind the 2D HUD and triggers false SUPPRESS(opaque) HUD suppression.
+    ID3D11RenderTargetView* target_world_rtv = orig_world_rtv;
+    const char* world_src_tag = "wvd_rtv";
+    DXGI_FORMAT world_rtv_fmt = DXGI_FORMAT_UNKNOWN;
+    if (target_world_rtv != nullptr && orig_world_tex != nullptr && orig_world_tex != next_bb) {
+        ID3D11Resource* probe_res = nullptr;
+        target_world_rtv->GetResource(&probe_res);
+        if (probe_res != nullptr) {
+            const bool rtv_is_bb = (probe_res == static_cast<ID3D11Resource*>(next_bb));
+            probe_res->Release();
+            if (rtv_is_bb) {
+                target_world_rtv = nullptr;
+            }
+        }
+    }
+    if (target_world_rtv == nullptr && orig_world_tex != nullptr && orig_world_tex != next_bb) {
+        world_src_tag = "merge_main_tex";
+        if (impl_->cached_orig_world_tex != orig_world_tex || impl_->cached_orig_world_rtv == nullptr) {
+            if (impl_->cached_orig_world_rtv) {
+                impl_->cached_orig_world_rtv->Release();
+                impl_->cached_orig_world_rtv = nullptr;
+            }
+            if (impl_->cached_orig_world_tex) {
+                impl_->cached_orig_world_tex->Release();
+                impl_->cached_orig_world_tex = nullptr;
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            orig_world_tex->GetDesc(&td);
+            if ((td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0u &&
+                td.Width >= 256u && td.Height >= 256u) {
+                D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+                rtvd.Format = make_rtv_format(td.Format);
+                rtvd.ViewDimension = (td.SampleDesc.Count > 1u)
+                    ? D3D11_RTV_DIMENSION_TEXTURE2DMS
+                    : D3D11_RTV_DIMENSION_TEXTURE2D;
+                ID3D11RenderTargetView* created = nullptr;
+                if (SUCCEEDED(device->CreateRenderTargetView(orig_world_tex, &rtvd, &created)) &&
+                    created != nullptr) {
+                    orig_world_tex->AddRef();
+                    impl_->cached_orig_world_tex = orig_world_tex;
+                    impl_->cached_orig_world_rtv = created;
+                    world_rtv_fmt = rtvd.Format;
+                }
+            }
+        }
+        target_world_rtv = impl_->cached_orig_world_rtv;
+    }
+
+    if (target_world_rtv != nullptr) {
         ID3D11Resource* orig_res = nullptr;
-        orig_world_rtv->GetResource(&orig_res);
+        target_world_rtv->GetResource(&orig_res);
         if (orig_res != nullptr) {
             const bool same_as_bb = (orig_res == static_cast<ID3D11Resource*>(next_bb));
             if (!same_as_bb) {
-                context->ClearRenderTargetView(orig_world_rtv, clear_zero);
+                context->ClearRenderTargetView(target_world_rtv, clear_zero);
             }
             if (!impl_->logged_orig_rtv_clear) {
                 D3D11_TEXTURE2D_DESC od{};
@@ -4993,8 +5102,14 @@ void XrTheaterSession::clear_backbuffer_for_hud(IDXGISwapChain* swap_chain,
                     orig_tex->GetDesc(&od);
                     orig_tex->Release();
                 }
-                log::write("xr: HUD orig WVD RTV clear active %ux%u fmt=%d sameAsBb=%d",
-                           od.Width, od.Height, static_cast<int>(od.Format), same_as_bb ? 1 : 0);
+                if (world_rtv_fmt == DXGI_FORMAT_UNKNOWN) {
+                    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+                    target_world_rtv->GetDesc(&rd);
+                    world_rtv_fmt = rd.Format;
+                }
+                log::write("xr: HUD orig MainTexture RTV clear active %ux%u fmt=%d rtvFmt=%d sameAsBb=%d src=%s",
+                           od.Width, od.Height, static_cast<int>(od.Format),
+                           static_cast<int>(world_rtv_fmt), same_as_bb ? 1 : 0, world_src_tag);
                 impl_->logged_orig_rtv_clear = true;
             }
             const uint32_t prev_o = impl_->orig_world_rtv_cleared_frames.load(std::memory_order_relaxed);
@@ -5023,9 +5138,20 @@ void XrTheaterSession::on_resize(uint32_t /*new_width*/, uint32_t /*new_height*/
     impl_->copy_w = 0;
     impl_->copy_h = 0;
     impl_->copy_fmt = DXGI_FORMAT_UNKNOWN;
+    impl_->last_bb_fmt.store(static_cast<uint32_t>(DXGI_FORMAT_UNKNOWN), std::memory_order_relaxed);
     impl_->quad_target.release();
     impl_->hud_quad_target.release();
     impl_->release_hud_resources();
+}
+
+void XrTheaterSession::sync_backbuffer_format(IDXGISwapChain* swap_chain) {
+    if (!impl_ || !swap_chain) return;
+    DXGI_SWAP_CHAIN_DESC sc_desc{};
+    if (SUCCEEDED(swap_chain->GetDesc(&sc_desc))) {
+        impl_->last_bb_w.store(sc_desc.BufferDesc.Width, std::memory_order_relaxed);
+        impl_->last_bb_h.store(sc_desc.BufferDesc.Height, std::memory_order_relaxed);
+        impl_->last_bb_fmt.store(static_cast<uint32_t>(sc_desc.BufferDesc.Format), std::memory_order_relaxed);
+    }
 }
 
 void XrTheaterSession::recenter() {
@@ -5459,6 +5585,16 @@ bool should_capture_vr_ui_overlay(bool use_native,
     return use_native && (vr_hud_enabled || ui_menu_active);
 }
 
+bool should_use_auto_2d_cutscene(RenderMode mode,
+                                 uint32_t stale_world_frames,
+                                 bool aim_live,
+                                 bool in_menu_diorama) {
+    if (mode != RenderMode::StereoSBS && mode != RenderMode::Mono6DOF) {
+        return false;
+    }
+    return !aim_live && !in_menu_diorama && stale_world_frames >= 6u;
+}
+
 VrHudOverlayDecision decide_vr_hud_overlay(bool want_vr_hud,
                                            bool aim_live,
                                            bool probe_valid,
@@ -5475,8 +5611,9 @@ VrHudOverlayDecision decide_vr_hud_overlay(bool want_vr_hud,
     }
     // Confirmed 2D menu states (Main Menu, Pause, Respawn, Defeat/Continue, Victory, Error dialogs):
     // NEVER suppress the 2D menu panel in VR. Dim bright 3D battlefields strongly (0.62) behind
-    // Pause/Defeat dialogs, keep Main Menu studio diorama natural (0.12), and NEVER dim active
-    // Starfighter Assault / Vehicle gameplay (!aim_live && !in_game_menu).
+    // Pause/Defeat dialogs, keep Main Menu studio diorama natural (0.12), use solid opaque backing
+    // (1.0) for fullscreen opaque 2D cutscenes/splash frames so dark frames never look transparent,
+    // and NEVER dim active Starfighter Assault / Vehicle gameplay (!aim_live && !in_game_menu).
     if (in_menu_diorama) {
         d.allow = true;
         d.menu_dim = 0.12f;
@@ -5485,8 +5622,10 @@ VrHudOverlayDecision decide_vr_hud_overlay(bool want_vr_hud,
     }
     if (!aim_live && in_game_menu) {
         d.allow = true;
-        d.menu_dim = 0.62f;
-        d.reason = "ALLOW(menu)";
+        const bool fullscreen_2d_frame =
+            probe_valid && probe.lit_count >= 12u && probe.corner_lit_count >= 3u;
+        d.menu_dim = fullscreen_2d_frame ? 1.0f : 0.62f;
+        d.reason = fullscreen_2d_frame ? "ALLOW(opaque_2d)" : "ALLOW(menu)";
         return d;
     }
     if (!probe_valid) {
@@ -5544,6 +5683,23 @@ DXGI_FORMAT select_preferred_swapchain_format(const int64_t* formats, size_t cou
 
 bool should_encode_srgb_in_shader(DXGI_FORMAT target_format, bool is_linear) {
     return is_linear && !is_srgb_format(target_format) && !is_float_format(target_format);
+}
+
+DXGI_FORMAT make_rtv_format(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        default:
+            return fmt;
+    }
 }
 
 }  // namespace swbf2vr::xr

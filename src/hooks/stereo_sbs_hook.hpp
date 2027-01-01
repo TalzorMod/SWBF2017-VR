@@ -132,6 +132,10 @@ void set_native_eye_render_targets(const NativeEyeRenderTargets& rt);
 // captured before our native eye RT redirect (so on_post_present can clear it for transparent VR HUD).
 // Caller MUST Release() non-null pointers.
 void* acquire_orig_world_d3d_rtv();
+// Returns an AddRef'd ID3D11Texture2D* (as void*) for GameRenderer/MainTexture/FrameGraph captured
+// from GameRenderer::merge (used when WVD[0].outputColor is null in HDR10_Float / FrameGraph mode).
+// Caller MUST Release() non-null pointers.
+void* acquire_orig_world_d3d_tex();
 void clear_orig_world_d3d_rtv();
 bool is_using_native_eye_rt();
 WorldOutputColorSpace classify_view_params_output_space(uint8_t display_mapping_enable,

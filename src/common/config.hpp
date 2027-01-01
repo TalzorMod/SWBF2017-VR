@@ -85,6 +85,9 @@ struct Config {
     int weapon_smoothing = 1;                // Controller jitter filter: 0=off 1=low 2=medium 3=high
     bool two_handed_grip = true;              // Off-hand virtual stock stabilization in Hand-Aim
     float height_offset_m = 0.0f;             // Seated/standing vertical eye offset (-0.60..+0.60 m)
+    bool vr_force_1p_heroes = true;           // Snap 3P Hero/Reinforcement chase camera to 1P visor position
+    float hero_1p_fwd_m = 0.13f;              // 3P->1P forward offset ahead of character head pivot (-0.20..+0.60 m)
+    float hero_1p_up_m = 0.02f;               // 3P->1P vertical offset above character head pivot (-0.30..+0.50 m)
     std::string reticle_style = "crosshair";  // "crosshair" | "dot"
     bool vr_melee_gesture = true;             // Physical melee swing gesture (R3 pulse)
     bool vr_cooling_gesture = false;          // Off-hand tap near weapon for cooling flush (X pulse)

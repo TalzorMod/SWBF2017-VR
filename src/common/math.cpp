@@ -1157,10 +1157,11 @@ Vec3 compute_muzzle_in_aim_space(const FirstPersonWeaponDelta& delta,
                                  float right_m,
                                  float up_m,
                                  float forward_m,
-                                 float world_scale) {
-    // Matches SWBF2017's compute_first_person_weapon_mesh_delta() locked 6DOF weapon placement
-    // (including hand_y_bias, head/chin clearance cylinder, base_z_offset, and local_rot) so
-    // Fire From Gun shots originate directly at the drawn barrel tip.
+                                 float world_scale,
+                                 bool is_hero_3p_blaster) {
+    // Matches SWBF2017's compute_first_person_weapon_mesh_delta() (or compute_third_person_weapon_mesh_delta()
+    // when is_hero_3p_blaster == true) locked 6DOF weapon placement so Fire From Gun shots originate directly
+    // at the drawn barrel tip.
     const float ws = std::clamp(world_scale, 0.25f, 4.0f);
     const Quat inv_aim_yaw = quat_from_yaw_rad(-delta.aim_yaw_rad);
 
@@ -1171,8 +1172,17 @@ Vec3 compute_muzzle_in_aim_space(const FirstPersonWeaponDelta& delta,
     }
 
     const Vec3 hand_from_head_raw = rotate_vec3(inv_aim_yaw, delta.hand_offset_from_head);
-    const float hand_y_bias = delta.base_y_offset * 0.5f;
-    const Vec3 hand_h = clamp_locked_hand_offset(hand_from_head_raw, hand_y_bias, ws);
+    Vec3 hand_h{};
+    if (is_hero_3p_blaster) {
+        hand_h = {
+            std::clamp(hand_from_head_raw.x * ws, -0.65f * ws, 0.65f * ws),
+            std::clamp(hand_from_head_raw.y * ws, -0.38f * ws, 0.40f * ws),
+            std::clamp(hand_from_head_raw.z * ws, -0.75f * ws, -0.26f * ws),
+        };
+    } else {
+        const float hand_y_bias = delta.base_y_offset * 0.5f;
+        hand_h = clamp_locked_hand_offset(hand_from_head_raw, hand_y_bias, ws);
+    }
 
     const Vec3 total_h{head_h.x + hand_h.x, head_h.y + hand_h.y, head_h.z + hand_h.z};
     const Vec3 target_grip_local = rotate_vec3(quat_from_pitch_rad(-delta.aim_pitch_rad), total_h);
@@ -1245,6 +1255,1299 @@ void rotate_move_to_aim_frame(float& x, float& y, float head_yaw_rad, float aim_
     const float ny = x * s + y * c;
     x = std::clamp(nx, -1.0f, 1.0f);
     y = std::clamp(ny, -1.0f, 1.0f);
+}
+
+void remove_third_person_shoulder_offset(const float target_pos[3],
+                                         float shift_x,
+                                         float shift_z,
+                                         float sim_yaw_rad,
+                                         float render_yaw_rad,
+                                         float out_centered_pos[3]) {
+    if (!target_pos || !out_centered_pos) {
+        return;
+    }
+    out_centered_pos[0] = target_pos[0];
+    out_centered_pos[1] = target_pos[1];
+    out_centered_pos[2] = target_pos[2];
+    if (!std::isfinite(target_pos[0]) || !std::isfinite(target_pos[1]) || !std::isfinite(target_pos[2]) ||
+        !std::isfinite(shift_x) || !std::isfinite(shift_z)) {
+        return;
+    }
+    const float mag = std::hypot(shift_x, shift_z);
+    if (!std::isfinite(mag) || mag < 1e-5f || mag > 1.5f) {
+        return;
+    }
+    float dyaw = 0.0f;
+    if (std::isfinite(sim_yaw_rad) && std::isfinite(render_yaw_rad)) {
+        const float raw_dyaw = wrap_angle_pi(render_yaw_rad - sim_yaw_rad);
+        if (std::fabs(raw_dyaw) < 0.75f) {
+            dyaw = raw_dyaw;
+        }
+    }
+    // Frostbite AimSim yaw basis (0x1416DF51C): x' = x*cos(y) - z*sin(y), z' = x*sin(y) + z*cos(y).
+    const float c = std::cos(dyaw);
+    const float s = std::sin(dyaw);
+    const float rx = shift_x * c - shift_z * s;
+    const float rz = shift_x * s + shift_z * c;
+    out_centered_pos[0] = target_pos[0] - rx;
+    out_centered_pos[1] = target_pos[1];
+    out_centered_pos[2] = target_pos[2] - rz;
+}
+
+bool compute_third_person_to_first_person_pos(const float cam_tf[16],
+                                              const float target_pos[3],
+                                              float fwd_m,
+                                              float up_m,
+                                              float out_pos[3]) {
+    if (!cam_tf || !target_pos || !out_pos) {
+        return false;
+    }
+    if (!std::isfinite(target_pos[0]) || !std::isfinite(target_pos[1]) || !std::isfinite(target_pos[2]) ||
+        !std::isfinite(cam_tf[4]) || !std::isfinite(cam_tf[5]) || !std::isfinite(cam_tf[6]) ||
+        !std::isfinite(cam_tf[8]) || !std::isfinite(cam_tf[9]) || !std::isfinite(cam_tf[10])) {
+        return false;
+    }
+    const float clamped_fwd = std::isfinite(fwd_m) ? std::clamp(fwd_m, -0.20f, 0.60f) : 0.22f;
+    const float clamped_up = std::isfinite(up_m) ? std::clamp(up_m, -0.30f, 0.50f) : 0.08f;
+    // Frostbite row-major LinearTransform: row 1 = up (+Y), row 2 = back (+Z, so forward = -row 2).
+    const float fx = -cam_tf[8];
+    const float fy = -cam_tf[9];
+    const float fz = -cam_tf[10];
+    const float ux = cam_tf[4];
+    const float uy = cam_tf[5];
+    const float uz = cam_tf[6];
+    out_pos[0] = target_pos[0] + fx * clamped_fwd + ux * clamped_up;
+    out_pos[1] = target_pos[1] + fy * clamped_fwd + uy * clamped_up;
+    out_pos[2] = target_pos[2] + fz * clamped_fwd + uz * clamped_up;
+    return std::isfinite(out_pos[0]) && std::isfinite(out_pos[1]) && std::isfinite(out_pos[2]);
+}
+
+bool compute_hero_hand_fist_basis(const float hand_world[3],
+                                  const float elbow_world[3],
+                                  const float* index_world_opt,
+                                  const float* middle_world_opt,
+                                  const float* pinky_world_opt,
+                                  const float* thumb_world_opt,
+                                  float out_basis_rows[9]) {
+    if (!hand_world || !elbow_world || !out_basis_rows) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(hand_world[i]) || !std::isfinite(elbow_world[i])) {
+            return false;
+        }
+    }
+    const double fx0 = static_cast<double>(hand_world[0]) - static_cast<double>(elbow_world[0]);
+    const double fy0 = static_cast<double>(hand_world[1]) - static_cast<double>(elbow_world[1]);
+    const double fz0 = static_cast<double>(hand_world[2]) - static_cast<double>(elbow_world[2]);
+    const double flen = std::sqrt(fx0 * fx0 + fy0 * fy0 + fz0 * fz0);
+    if (!std::isfinite(flen) || flen < 0.06 || flen > 0.70) {
+        return false;
+    }
+    const double fore_dir[3] = {fx0 / flen, fy0 / flen, fz0 / flen};
+
+    auto valid_joint = [&](const float* p, double min_d, double max_d) -> bool {
+        if (!p || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
+            return false;
+        }
+        const double dx = static_cast<double>(p[0]) - static_cast<double>(hand_world[0]);
+        const double dy = static_cast<double>(p[1]) - static_cast<double>(hand_world[1]);
+        const double dz = static_cast<double>(p[2]) - static_cast<double>(hand_world[2]);
+        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+        return std::isfinite(d) && d >= min_d && d <= max_d;
+    };
+
+    const bool has_index = valid_joint(index_world_opt, 0.010, 0.28);
+    const bool has_middle = valid_joint(middle_world_opt, 0.015, 0.28);
+    const bool has_pinky = valid_joint(pinky_world_opt, 0.010, 0.28);
+    const bool has_thumb = valid_joint(thumb_world_opt, 0.010, 0.28);
+
+    // 1. Palm forward axis (wrist -> knuckles): rigid with metacarpals, independent of finger tip curl.
+    double fwd[3] = {fore_dir[0], fore_dir[1], fore_dir[2]};
+    bool have_palm_fwd = false;
+    if (has_middle) {
+        const double mx = static_cast<double>(middle_world_opt[0]) - static_cast<double>(hand_world[0]);
+        const double my = static_cast<double>(middle_world_opt[1]) - static_cast<double>(hand_world[1]);
+        const double mz = static_cast<double>(middle_world_opt[2]) - static_cast<double>(hand_world[2]);
+        const double mlen = std::sqrt(mx * mx + my * my + mz * mz);
+        if (mlen >= 0.015) {
+            const double cx = mx / mlen, cy = my / mlen, cz = mz / mlen;
+            if (cx * fore_dir[0] + cy * fore_dir[1] + cz * fore_dir[2] > -0.35) {
+                fwd[0] = cx; fwd[1] = cy; fwd[2] = cz;
+                have_palm_fwd = true;
+            }
+        }
+    }
+    if (!have_palm_fwd && has_index && has_pinky) {
+        const double mx = 0.5 * (static_cast<double>(index_world_opt[0]) + static_cast<double>(pinky_world_opt[0])) -
+                          static_cast<double>(hand_world[0]);
+        const double my = 0.5 * (static_cast<double>(index_world_opt[1]) + static_cast<double>(pinky_world_opt[1])) -
+                          static_cast<double>(hand_world[1]);
+        const double mz = 0.5 * (static_cast<double>(index_world_opt[2]) + static_cast<double>(pinky_world_opt[2])) -
+                          static_cast<double>(hand_world[2]);
+        const double mlen = std::sqrt(mx * mx + my * my + mz * mz);
+        if (mlen >= 0.015) {
+            const double cx = mx / mlen, cy = my / mlen, cz = mz / mlen;
+            if (cx * fore_dir[0] + cy * fore_dir[1] + cz * fore_dir[2] > -0.35) {
+                fwd[0] = cx; fwd[1] = cy; fwd[2] = cz;
+            }
+        }
+    }
+
+    // 2. Thumb-up axis (pinky -> index knuckle, fallback pinky/wrist -> thumb), orthogonalized to fwd.
+    auto try_up_axis = [&](double ux, double uy, double uz, double min_span, double out_up[3]) -> bool {
+        const double raw_len = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (!std::isfinite(raw_len) || raw_len < min_span) {
+            return false;
+        }
+        const double d = ux * fwd[0] + uy * fwd[1] + uz * fwd[2];
+        const double px = ux - d * fwd[0];
+        const double py = uy - d * fwd[1];
+        const double pz = uz - d * fwd[2];
+        const double plen = std::sqrt(px * px + py * py + pz * pz);
+        if (!std::isfinite(plen) || plen < 0.008) {
+            return false;
+        }
+        out_up[0] = px / plen;
+        out_up[1] = py / plen;
+        out_up[2] = pz / plen;
+        return true;
+    };
+
+    double up[3]{};
+    bool have_up = false;
+    if (has_index && has_pinky) {
+        have_up = try_up_axis(
+            static_cast<double>(index_world_opt[0]) - static_cast<double>(pinky_world_opt[0]),
+            static_cast<double>(index_world_opt[1]) - static_cast<double>(pinky_world_opt[1]),
+            static_cast<double>(index_world_opt[2]) - static_cast<double>(pinky_world_opt[2]),
+            0.012, up);
+    }
+    if (!have_up && has_thumb && has_pinky) {
+        have_up = try_up_axis(
+            static_cast<double>(thumb_world_opt[0]) - static_cast<double>(pinky_world_opt[0]),
+            static_cast<double>(thumb_world_opt[1]) - static_cast<double>(pinky_world_opt[1]),
+            static_cast<double>(thumb_world_opt[2]) - static_cast<double>(pinky_world_opt[2]),
+            0.012, up);
+    }
+    if (!have_up && has_thumb) {
+        have_up = try_up_axis(
+            static_cast<double>(thumb_world_opt[0]) - static_cast<double>(hand_world[0]),
+            static_cast<double>(thumb_world_opt[1]) - static_cast<double>(hand_world[1]),
+            static_cast<double>(thumb_world_opt[2]) - static_cast<double>(hand_world[2]),
+            0.010, up);
+    }
+    if (!have_up) {
+        return false;
+    }
+
+    // 3. Complete right-handed orthonormal SO(3) frame [right, up, back] with back = -fwd.
+    const double back[3] = {-fwd[0], -fwd[1], -fwd[2]};
+    double right[3] = {
+        up[1] * back[2] - up[2] * back[1],
+        up[2] * back[0] - up[0] * back[2],
+        up[0] * back[1] - up[1] * back[0],
+    };
+    const double rlen = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    if (!std::isfinite(rlen) || rlen < 0.90) {
+        return false;
+    }
+    right[0] /= rlen;
+    right[1] /= rlen;
+    right[2] /= rlen;
+
+    const double det = right[0] * (up[1] * back[2] - up[2] * back[1]) +
+                       right[1] * (up[2] * back[0] - up[0] * back[2]) +
+                       right[2] * (up[0] * back[1] - up[1] * back[0]);
+    if (!std::isfinite(det) || det < 0.95) {
+        return false;
+    }
+
+    out_basis_rows[0] = static_cast<float>(right[0]);
+    out_basis_rows[1] = static_cast<float>(right[1]);
+    out_basis_rows[2] = static_cast<float>(right[2]);
+    out_basis_rows[3] = static_cast<float>(up[0]);
+    out_basis_rows[4] = static_cast<float>(up[1]);
+    out_basis_rows[5] = static_cast<float>(up[2]);
+    out_basis_rows[6] = static_cast<float>(back[0]);
+    out_basis_rows[7] = static_cast<float>(back[1]);
+    out_basis_rows[8] = static_cast<float>(back[2]);
+    for (int i = 0; i < 9; ++i) {
+        if (!std::isfinite(out_basis_rows[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool compose_rigid_delta_from_bases(const float src_pos[3],
+                                    const float src_basis_rows[9],
+                                    const float dst_pos[3],
+                                    const float dst_basis_rows[9],
+                                    float out_world_delta[16]) {
+    if (!src_pos || !src_basis_rows || !dst_pos || !dst_basis_rows || !out_world_delta) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(src_pos[i]) || !std::isfinite(dst_pos[i])) {
+            return false;
+        }
+    }
+    auto load_orthonormal_rows = [](const float in[9], double out[3][3]) -> bool {
+        for (int i = 0; i < 9; ++i) {
+            if (!std::isfinite(in[i])) {
+                return false;
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            double v[3] = {in[r * 3 + 0], in[r * 3 + 1], in[r * 3 + 2]};
+            const double len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (!std::isfinite(len) || len < 0.95 || len > 1.05) {
+                return false;
+            }
+            out[r][0] = v[0] / len;
+            out[r][1] = v[1] / len;
+            out[r][2] = v[2] / len;
+        }
+        const double d01 = std::fabs(out[0][0] * out[1][0] + out[0][1] * out[1][1] + out[0][2] * out[1][2]);
+        const double d02 = std::fabs(out[0][0] * out[2][0] + out[0][1] * out[2][1] + out[0][2] * out[2][2]);
+        const double d12 = std::fabs(out[1][0] * out[2][0] + out[1][1] * out[2][1] + out[1][2] * out[2][2]);
+        const double det = out[0][0] * (out[1][1] * out[2][2] - out[1][2] * out[2][1]) +
+                           out[0][1] * (out[1][2] * out[2][0] - out[1][0] * out[2][2]) +
+                           out[0][2] * (out[1][0] * out[2][1] - out[1][1] * out[2][0]);
+        return d01 < 0.05 && d02 < 0.05 && d12 < 0.05 && det > 0.90;
+    };
+
+    double src_r[3][3]{};
+    double dst_r[3][3]{};
+    if (!load_orthonormal_rows(src_basis_rows, src_r) ||
+        !load_orthonormal_rows(dst_basis_rows, dst_r)) {
+        return false;
+    }
+
+    double rw[3][3]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            rw[r][c] = src_r[0][r] * dst_r[0][c] +
+                       src_r[1][r] * dst_r[1][c] +
+                       src_r[2][r] * dst_r[2][c];
+        }
+    }
+
+    const double ox = static_cast<double>(src_pos[0]);
+    const double oy = static_cast<double>(src_pos[1]);
+    const double oz = static_cast<double>(src_pos[2]);
+    const double tx = static_cast<double>(dst_pos[0]) - (ox * rw[0][0] + oy * rw[1][0] + oz * rw[2][0]);
+    const double ty = static_cast<double>(dst_pos[1]) - (ox * rw[0][1] + oy * rw[1][1] + oz * rw[2][1]);
+    const double tz = static_cast<double>(dst_pos[2]) - (ox * rw[0][2] + oy * rw[1][2] + oz * rw[2][2]);
+
+    out_world_delta[0]  = static_cast<float>(rw[0][0]);
+    out_world_delta[1]  = static_cast<float>(rw[0][1]);
+    out_world_delta[2]  = static_cast<float>(rw[0][2]);
+    out_world_delta[3]  = 0.0f;
+    out_world_delta[4]  = static_cast<float>(rw[1][0]);
+    out_world_delta[5]  = static_cast<float>(rw[1][1]);
+    out_world_delta[6]  = static_cast<float>(rw[1][2]);
+    out_world_delta[7]  = 0.0f;
+    out_world_delta[8]  = static_cast<float>(rw[2][0]);
+    out_world_delta[9]  = static_cast<float>(rw[2][1]);
+    out_world_delta[10] = static_cast<float>(rw[2][2]);
+    out_world_delta[11] = 0.0f;
+    out_world_delta[12] = static_cast<float>(tx);
+    out_world_delta[13] = static_cast<float>(ty);
+    out_world_delta[14] = static_cast<float>(tz);
+    out_world_delta[15] = 1.0f;
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(out_world_delta[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool compute_third_person_weapon_mesh_delta(const float base_transform[16],
+                                            const FirstPersonWeaponDelta& delta,
+                                            const float orig_weapon_pos[3],
+                                            float world_scale,
+                                            float out_world_delta[16],
+                                            float out_target_pos[3],
+                                            const float* orig_hand_basis_opt,
+                                            float out_vr_basis_rows[9]) {
+    if (!base_transform || !orig_weapon_pos || !out_world_delta) {
+        return false;
+    }
+    for (int i = 0; i < 16; ++i) {
+        out_world_delta[i] = 0.0f;
+    }
+    out_world_delta[0] = out_world_delta[5] = out_world_delta[10] = out_world_delta[15] = 1.0f;
+
+    if (!std::isfinite(orig_weapon_pos[0]) || !std::isfinite(orig_weapon_pos[1]) || !std::isfinite(orig_weapon_pos[2])) {
+        return false;
+    }
+    for (int i : {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14}) {
+        if (!std::isfinite(base_transform[i])) {
+            return false;
+        }
+    }
+
+    const Vec3 right_g{base_transform[0], base_transform[1], base_transform[2]};
+    const Vec3 up_g{base_transform[4], base_transform[5], base_transform[6]};
+    const Vec3 back_g{base_transform[8], base_transform[9], base_transform[10]};
+    const Vec3 pos_g{base_transform[12], base_transform[13], base_transform[14]};
+    const float ws = std::clamp(std::isfinite(world_scale) ? world_scale : 1.0f, 0.25f, 4.0f);
+
+    // Horizontal aim-aligned basis at base_transform (handles steep look-up/down gracefully).
+    Vec3 back_h{0.0f, 0.0f, 1.0f};
+    Vec3 right_h{1.0f, 0.0f, 0.0f};
+    const Vec3 up_h{0.0f, 1.0f, 0.0f};
+    const float len_bz = std::hypot(back_g.x, back_g.z);
+    if (len_bz > 0.02f) {
+        back_h = {back_g.x / len_bz, 0.0f, back_g.z / len_bz};
+        right_h = {back_h.z, 0.0f, -back_h.x};
+    } else {
+        const float len_rx = std::hypot(right_g.x, right_g.z);
+        if (len_rx > 0.02f) {
+            right_h = {right_g.x / len_rx, 0.0f, right_g.z / len_rx};
+            back_h = {-right_h.z, 0.0f, right_h.x};
+        }
+    }
+
+    const Quat inv_aim_yaw = quat_from_yaw_rad(-delta.aim_yaw_rad);
+    Vec3 head_h{0.0f, 0.0f, 0.0f};
+    if (delta.cancel_head_translation) {
+        const Vec3 hh = rotate_vec3(inv_aim_yaw, delta.head_offset_world);
+        head_h = {hh.x * ws, hh.y * ws, hh.z * ws};
+    }
+
+    // Optional orthonormal 3P hand/fist basis [right, up, back] for melee/lightsaber Heroes so
+    // the 3P fist + lightsaber rotate rigidly from any downward/sideways idle stance into the VR
+    // controller's upright thumb-on-top frame.
+    bool use_orig_hand_basis = false;
+    double orig_hand_rows[3][3]{};
+    if (orig_hand_basis_opt != nullptr) {
+        bool all_fin = true;
+        for (int i = 0; i < 9; ++i) {
+            if (!std::isfinite(orig_hand_basis_opt[i])) {
+                all_fin = false;
+                break;
+            }
+        }
+        if (all_fin) {
+            double r0[3] = {orig_hand_basis_opt[0], orig_hand_basis_opt[1], orig_hand_basis_opt[2]};
+            double r1[3] = {orig_hand_basis_opt[3], orig_hand_basis_opt[4], orig_hand_basis_opt[5]};
+            double r2[3] = {orig_hand_basis_opt[6], orig_hand_basis_opt[7], orig_hand_basis_opt[8]};
+            const double l0 = std::sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+            const double l1 = std::sqrt(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+            const double l2 = std::sqrt(r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]);
+            if (l0 > 0.95 && l0 < 1.05 && l1 > 0.95 && l1 < 1.05 && l2 > 0.95 && l2 < 1.05) {
+                for (int k = 0; k < 3; ++k) {
+                    r0[k] /= l0;
+                    r1[k] /= l1;
+                    r2[k] /= l2;
+                }
+                const double d01 = std::fabs(r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2]);
+                const double d02 = std::fabs(r0[0] * r2[0] + r0[1] * r2[1] + r0[2] * r2[2]);
+                const double d12 = std::fabs(r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2]);
+                const double det = r0[0] * (r1[1] * r2[2] - r1[2] * r2[1]) +
+                                   r0[1] * (r1[2] * r2[0] - r1[0] * r2[2]) +
+                                   r0[2] * (r1[0] * r2[1] - r1[1] * r2[0]);
+                if (d01 < 0.05 && d02 < 0.05 && d12 < 0.05 && det > 0.90) {
+                    for (int k = 0; k < 3; ++k) {
+                        orig_hand_rows[0][k] = r0[k];
+                        orig_hand_rows[1][k] = r1[k];
+                        orig_hand_rows[2][k] = r2[k];
+                    }
+                    use_orig_hand_basis = true;
+                }
+            }
+        }
+    }
+
+    Quat local_rot{0.0f, 0.0f, 0.0f, 1.0f};
+    double target_w[3] = {pos_g.x, pos_g.y, pos_g.z};
+
+    if (delta.apply_hand_6dof) {
+        const Vec3 hand_raw = rotate_vec3(inv_aim_yaw, delta.hand_offset_from_head);
+        // Place the 3P weapon's actual center directly at the player's live 6DOF VR hand without
+        // the 1P-rifle downward chin bias. Short 3P blasters clamp to y >= -0.38m, z <= -0.26m to
+        // stay inside the lower FOV; melee/lightsaber Heroes allow natural 90-deg elbow height
+        // (y >= -0.48m, z <= -0.20m) so the upper arm hangs down cleanly with a 90-deg forearm.
+        const float min_hand_y = use_orig_hand_basis ? (-0.48f * ws) : (-0.38f * ws);
+        const float max_hand_z = use_orig_hand_basis ? (-0.20f * ws) : (-0.26f * ws);
+        Vec3 hand_h{
+            std::clamp(hand_raw.x * ws, -0.65f * ws, 0.65f * ws),
+            std::clamp(hand_raw.y * ws, min_hand_y, 0.40f * ws),
+            std::clamp(hand_raw.z * ws, -0.75f * ws, max_hand_z),
+        };
+        // Gentle eye-clearance guard so the 3P weapon never clips inside the 0.12m Hero near plane.
+        const float min_r = 0.24f * ws;
+        if (hand_h.y > -0.18f * ws) {
+            const float r_xz = std::hypot(hand_h.x, hand_h.z);
+            if (r_xz < min_r) {
+                if (r_xz > 1e-4f) {
+                    const float s = min_r / r_xz;
+                    hand_h.x *= s;
+                    hand_h.z *= s;
+                } else {
+                    hand_h.z = -min_r;
+                }
+            }
+        }
+
+        const Quat q_aim = mul(quat_from_yaw_rad(delta.aim_yaw_rad), quat_from_pitch_rad(delta.aim_pitch_rad));
+        const Quat inv_aim = conjugate(q_aim);
+        float hy = 0.0f, hp = 0.0f, hr = 0.0f;
+        extract_euler_yxz(delta.hand_orient, hy, hp, hr);
+        const float max_yp = use_orig_hand_basis ? 0.85f : 0.65f;
+        const float max_roll = use_orig_hand_basis ? 1.45f : 1.20f;
+        const float dy = std::clamp(wrap_angle_pi(hy - delta.aim_yaw_rad), -max_yp, max_yp);
+        const float dp = std::clamp(hp - delta.aim_pitch_rad, -max_yp, max_yp);
+        const float dr = std::clamp(hr, -max_roll, max_roll);
+        const Quat q_live_hand = mul(mul(quat_from_yaw_rad(delta.aim_yaw_rad + dy),
+                                         quat_from_pitch_rad(delta.aim_pitch_rad + dp)),
+                                     quat_from_roll_rad(dr));
+        local_rot = normalize(mul(inv_aim, q_live_hand));
+
+        const Vec3 lx = rotate_vec3(local_rot, {1.0f, 0.0f, 0.0f});
+        const Vec3 ly = rotate_vec3(local_rot, {0.0f, 1.0f, 0.0f});
+        const Vec3 lz = rotate_vec3(local_rot, {0.0f, 0.0f, 1.0f});
+        const Vec3 hand_right_w{
+            lx.x * right_g.x + lx.y * up_g.x + lx.z * back_g.x,
+            lx.x * right_g.y + lx.y * up_g.y + lx.z * back_g.y,
+            lx.x * right_g.z + lx.y * up_g.z + lx.z * back_g.z,
+        };
+        const Vec3 hand_up_w{
+            ly.x * right_g.x + ly.y * up_g.x + ly.z * back_g.x,
+            ly.x * right_g.y + ly.y * up_g.y + ly.z * back_g.y,
+            ly.x * right_g.z + ly.y * up_g.z + ly.z * back_g.z,
+        };
+        const Vec3 hand_back_w{
+            lz.x * right_g.x + lz.y * up_g.x + lz.z * back_g.x,
+            lz.x * right_g.y + lz.y * up_g.y + lz.z * back_g.y,
+            lz.x * right_g.z + lz.y * up_g.z + lz.z * back_g.z,
+        };
+
+        const double px = static_cast<double>(head_h.x) + static_cast<double>(hand_h.x);
+        const double py = static_cast<double>(head_h.y) + static_cast<double>(hand_h.y);
+        const double pz = static_cast<double>(head_h.z) + static_cast<double>(hand_h.z);
+        const double gx = static_cast<double>(delta.grip_offset.x) * ws;
+        const double gy = static_cast<double>(delta.grip_offset.y) * ws;
+        const double gz = static_cast<double>(delta.grip_offset.z) * ws;
+
+        target_w[0] = static_cast<double>(pos_g.x) +
+                      px * right_h.x + py * up_h.x + pz * back_h.x +
+                      gx * hand_right_w.x + gy * hand_up_w.x - gz * hand_back_w.x;
+        target_w[1] = static_cast<double>(pos_g.y) +
+                      px * right_h.y + py * up_h.y + pz * back_h.y +
+                      gx * hand_right_w.y + gy * hand_up_w.y - gz * hand_back_w.y;
+        target_w[2] = static_cast<double>(pos_g.z) +
+                      px * right_h.z + py * up_h.z + pz * back_h.z +
+                      gx * hand_right_w.z + gy * hand_up_w.z - gz * hand_back_w.z;
+    } else {
+        // Head-Aim: raise the 3P Hero weapon cleanly into comfortable 1P lower-right/left view.
+        const double side = delta.left_handed ? -0.18 : 0.18;
+        const double off_r = (side + static_cast<double>(delta.grip_offset.x)) * ws;
+        const double off_u = (-0.20 + static_cast<double>(delta.base_y_offset) * 0.5 + static_cast<double>(delta.grip_offset.y)) * ws;
+        const double off_b = (-0.38 - static_cast<double>(delta.grip_offset.z)) * ws;
+        target_w[0] = static_cast<double>(pos_g.x) +
+                      static_cast<double>(head_h.x) * right_h.x + static_cast<double>(head_h.y) * up_h.x + static_cast<double>(head_h.z) * back_h.x +
+                      off_r * right_g.x + off_u * up_g.x + off_b * back_g.x;
+        target_w[1] = static_cast<double>(pos_g.y) +
+                      static_cast<double>(head_h.x) * right_h.y + static_cast<double>(head_h.y) * up_h.y + static_cast<double>(head_h.z) * back_h.y +
+                      off_r * right_g.y + off_u * up_g.y + off_b * back_g.y;
+        target_w[2] = static_cast<double>(pos_g.z) +
+                      static_cast<double>(head_h.x) * right_h.z + static_cast<double>(head_h.y) * up_h.z + static_cast<double>(head_h.z) * back_h.z +
+                      off_r * right_g.z + off_u * up_g.z + off_b * back_g.z;
+    }
+
+    // Build world-space 3x3 rotation R_w = M_base^T * M_local_rot * M_base (row-vector) in double precision.
+    const Vec3 lx = rotate_vec3(local_rot, {1.0f, 0.0f, 0.0f});
+    const Vec3 ly = rotate_vec3(local_rot, {0.0f, 1.0f, 0.0f});
+    const Vec3 lz = rotate_vec3(local_rot, {0.0f, 0.0f, 1.0f});
+    const double hr_w[3] = {
+        static_cast<double>(lx.x) * right_g.x + static_cast<double>(lx.y) * up_g.x + static_cast<double>(lx.z) * back_g.x,
+        static_cast<double>(lx.x) * right_g.y + static_cast<double>(lx.y) * up_g.y + static_cast<double>(lx.z) * back_g.y,
+        static_cast<double>(lx.x) * right_g.z + static_cast<double>(lx.y) * up_g.z + static_cast<double>(lx.z) * back_g.z,
+    };
+    const double hu_w[3] = {
+        static_cast<double>(ly.x) * right_g.x + static_cast<double>(ly.y) * up_g.x + static_cast<double>(ly.z) * back_g.x,
+        static_cast<double>(ly.x) * right_g.y + static_cast<double>(ly.y) * up_g.y + static_cast<double>(ly.z) * back_g.y,
+        static_cast<double>(ly.x) * right_g.z + static_cast<double>(ly.y) * up_g.z + static_cast<double>(ly.z) * back_g.z,
+    };
+    const double hb_w[3] = {
+        static_cast<double>(lz.x) * right_g.x + static_cast<double>(lz.y) * up_g.x + static_cast<double>(lz.z) * back_g.x,
+        static_cast<double>(lz.x) * right_g.y + static_cast<double>(lz.y) * up_g.y + static_cast<double>(lz.z) * back_g.y,
+        static_cast<double>(lz.x) * right_g.z + static_cast<double>(lz.y) * up_g.z + static_cast<double>(lz.z) * back_g.z,
+    };
+
+    const double base_rows[3][3] = {
+        {right_g.x, right_g.y, right_g.z},
+        {up_g.x,    up_g.y,    up_g.z},
+        {back_g.x,  back_g.y,  back_g.z},
+    };
+    const double (*src_rows)[3] = use_orig_hand_basis ? orig_hand_rows : base_rows;
+    double rw[3][3]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            rw[r][c] = src_rows[0][r] * hr_w[c] +
+                       src_rows[1][r] * hu_w[c] +
+                       src_rows[2][r] * hb_w[c];
+        }
+    }
+
+    const double ox = static_cast<double>(orig_weapon_pos[0]);
+    const double oy = static_cast<double>(orig_weapon_pos[1]);
+    const double oz = static_cast<double>(orig_weapon_pos[2]);
+    const double tx = target_w[0] - (ox * rw[0][0] + oy * rw[1][0] + oz * rw[2][0]);
+    const double ty = target_w[1] - (ox * rw[0][1] + oy * rw[1][1] + oz * rw[2][1]);
+    const double tz = target_w[2] - (ox * rw[0][2] + oy * rw[1][2] + oz * rw[2][2]);
+
+    out_world_delta[0]  = static_cast<float>(rw[0][0]);
+    out_world_delta[1]  = static_cast<float>(rw[0][1]);
+    out_world_delta[2]  = static_cast<float>(rw[0][2]);
+    out_world_delta[3]  = 0.0f;
+    out_world_delta[4]  = static_cast<float>(rw[1][0]);
+    out_world_delta[5]  = static_cast<float>(rw[1][1]);
+    out_world_delta[6]  = static_cast<float>(rw[1][2]);
+    out_world_delta[7]  = 0.0f;
+    out_world_delta[8]  = static_cast<float>(rw[2][0]);
+    out_world_delta[9]  = static_cast<float>(rw[2][1]);
+    out_world_delta[10] = static_cast<float>(rw[2][2]);
+    out_world_delta[11] = 0.0f;
+    out_world_delta[12] = static_cast<float>(tx);
+    out_world_delta[13] = static_cast<float>(ty);
+    out_world_delta[14] = static_cast<float>(tz);
+    out_world_delta[15] = 1.0f;
+
+    if (out_target_pos) {
+        out_target_pos[0] = static_cast<float>(target_w[0]);
+        out_target_pos[1] = static_cast<float>(target_w[1]);
+        out_target_pos[2] = static_cast<float>(target_w[2]);
+    }
+    if (out_vr_basis_rows) {
+        out_vr_basis_rows[0] = static_cast<float>(hr_w[0]);
+        out_vr_basis_rows[1] = static_cast<float>(hr_w[1]);
+        out_vr_basis_rows[2] = static_cast<float>(hr_w[2]);
+        out_vr_basis_rows[3] = static_cast<float>(hu_w[0]);
+        out_vr_basis_rows[4] = static_cast<float>(hu_w[1]);
+        out_vr_basis_rows[5] = static_cast<float>(hu_w[2]);
+        out_vr_basis_rows[6] = static_cast<float>(hb_w[0]);
+        out_vr_basis_rows[7] = static_cast<float>(hb_w[1]);
+        out_vr_basis_rows[8] = static_cast<float>(hb_w[2]);
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(out_world_delta[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool compute_frostbite_handle_pool_slot(uint32_t handle, uint32_t& out_bucket, uint32_t& out_local_idx) {
+    out_bucket = 0u;
+    out_local_idx = 0u;
+    if (handle < 2u || handle >= 0x01000000u) {
+        return false;
+    }
+    const uint64_t r9 = static_cast<uint64_t>(handle - 2u) + 0x10ull;
+    uint32_t msb = 0u;
+    uint64_t tmp = r9;
+    while (tmp >>= 1u) {
+        ++msb;
+    }
+    if (msb < 4u || msb >= 28u) {
+        return false;
+    }
+    out_bucket = msb - 4u;
+    out_local_idx = static_cast<uint32_t>(r9 & ((1ull << msb) - 1ull));
+    return true;
+}
+
+bool compute_mesh_instance_aabb_world_center(const float aabb_min[3],
+                                             const float aabb_max[3],
+                                             const float mesh_tf[16],
+                                             float out_world_center[3],
+                                             float out_size[3]) {
+    if (!aabb_min || !aabb_max || !mesh_tf || !out_world_center) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(aabb_min[i]) || !std::isfinite(aabb_max[i])) {
+            return false;
+        }
+        if (aabb_max[i] < aabb_min[i]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 15; ++i) {
+        if ((i % 4) != 3 && !std::isfinite(mesh_tf[i])) {
+            return false;
+        }
+    }
+    const double sx = static_cast<double>(aabb_max[0]) - static_cast<double>(aabb_min[0]);
+    const double sy = static_cast<double>(aabb_max[1]) - static_cast<double>(aabb_min[1]);
+    const double sz = static_cast<double>(aabb_max[2]) - static_cast<double>(aabb_min[2]);
+    if (sx > 8.0 || sy > 8.0 || sz > 8.0) {
+        return false;
+    }
+    const double diag_sq = sx * sx + sy * sy + sz * sz;
+    if (diag_sq < 1e-8) {
+        return false;
+    }
+
+    const double lx = 0.5 * (static_cast<double>(aabb_min[0]) + static_cast<double>(aabb_max[0]));
+    const double ly = 0.5 * (static_cast<double>(aabb_min[1]) + static_cast<double>(aabb_max[1]));
+    const double lz = 0.5 * (static_cast<double>(aabb_min[2]) + static_cast<double>(aabb_max[2]));
+    const double wx = lx * mesh_tf[0] + ly * mesh_tf[4] + lz * mesh_tf[8] + mesh_tf[12];
+    const double wy = lx * mesh_tf[1] + ly * mesh_tf[5] + lz * mesh_tf[9] + mesh_tf[13];
+    const double wz = lx * mesh_tf[2] + ly * mesh_tf[6] + lz * mesh_tf[10] + mesh_tf[14];
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) {
+        return false;
+    }
+
+    out_world_center[0] = static_cast<float>(wx);
+    out_world_center[1] = static_cast<float>(wy);
+    out_world_center[2] = static_cast<float>(wz);
+    if (out_size) {
+        out_size[0] = static_cast<float>(sx);
+        out_size[1] = static_cast<float>(sy);
+        out_size[2] = static_cast<float>(sz);
+    }
+    return true;
+}
+
+bool transform_aabb_by_frostbite_bone_3x4(const float part_min[3],
+                                          const float part_max[3],
+                                          const float bone_3x4[12],
+                                          const float* bone_origin_opt,
+                                          float out_min[3],
+                                          float out_max[3]) {
+    if (!part_min || !part_max || !bone_3x4 || !out_min || !out_max) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(part_min[i]) || !std::isfinite(part_max[i]) || part_max[i] < part_min[i]) {
+            return false;
+        }
+        if ((static_cast<double>(part_max[i]) - static_cast<double>(part_min[i])) > 8.0) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(bone_3x4[i])) {
+            return false;
+        }
+    }
+    double ox = 0.0, oy = 0.0, oz = 0.0;
+    if (bone_origin_opt) {
+        if (!std::isfinite(bone_origin_opt[0]) || !std::isfinite(bone_origin_opt[1]) ||
+            !std::isfinite(bone_origin_opt[2])) {
+            return false;
+        }
+        ox = static_cast<double>(bone_origin_opt[0]);
+        oy = static_cast<double>(bone_origin_opt[1]);
+        oz = static_cast<double>(bone_origin_opt[2]);
+    }
+    // Reject collapsed/zeroed skinning matrices (unused bones).
+    const double r0_sq = static_cast<double>(bone_3x4[0]) * bone_3x4[0] +
+                         static_cast<double>(bone_3x4[4]) * bone_3x4[4] +
+                         static_cast<double>(bone_3x4[8]) * bone_3x4[8];
+    const double r1_sq = static_cast<double>(bone_3x4[1]) * bone_3x4[1] +
+                         static_cast<double>(bone_3x4[5]) * bone_3x4[5] +
+                         static_cast<double>(bone_3x4[9]) * bone_3x4[9];
+    const double r2_sq = static_cast<double>(bone_3x4[2]) * bone_3x4[2] +
+                         static_cast<double>(bone_3x4[6]) * bone_3x4[6] +
+                         static_cast<double>(bone_3x4[10]) * bone_3x4[10];
+    if (r0_sq < 1e-4 || r1_sq < 1e-4 || r2_sq < 1e-4) {
+        return false;
+    }
+
+    // Exact Arvo interval transform matching Frostbite's 0x140E6A204..0x140E6A2B4:
+    //   out_axis_k = bone_row_k[3] + origin_k + sum_j (bone_row_k[j] * [part_min[j], part_max[j]]).
+    const double origins[3] = {ox, oy, oz};
+    for (int row = 0; row < 3; ++row) {
+        double lo = static_cast<double>(bone_3x4[row * 4 + 3]) + origins[row];
+        double hi = lo;
+        for (int col = 0; col < 3; ++col) {
+            const double m = static_cast<double>(bone_3x4[row * 4 + col]);
+            const double a = m * static_cast<double>(part_min[col]);
+            const double b = m * static_cast<double>(part_max[col]);
+            lo += (a < b) ? a : b;
+            hi += (a < b) ? b : a;
+        }
+        if (!std::isfinite(lo) || !std::isfinite(hi)) {
+            return false;
+        }
+        out_min[row] = static_cast<float>(lo);
+        out_max[row] = static_cast<float>(hi);
+    }
+    return true;
+}
+
+bool transform_point_by_frostbite_bone_3x4(const float bind_pt[3],
+                                           const float bone_3x4[12],
+                                           const float* bone_origin_opt,
+                                           float out_world[3]) {
+    if (!bind_pt || !bone_3x4 || !out_world) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(bind_pt[i])) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(bone_3x4[i])) {
+            return false;
+        }
+    }
+    const double r0_sq = static_cast<double>(bone_3x4[0]) * bone_3x4[0] +
+                         static_cast<double>(bone_3x4[4]) * bone_3x4[4] +
+                         static_cast<double>(bone_3x4[8]) * bone_3x4[8];
+    const double r1_sq = static_cast<double>(bone_3x4[1]) * bone_3x4[1] +
+                         static_cast<double>(bone_3x4[5]) * bone_3x4[5] +
+                         static_cast<double>(bone_3x4[9]) * bone_3x4[9];
+    const double r2_sq = static_cast<double>(bone_3x4[2]) * bone_3x4[2] +
+                         static_cast<double>(bone_3x4[6]) * bone_3x4[6] +
+                         static_cast<double>(bone_3x4[10]) * bone_3x4[10];
+    if (r0_sq < 1e-4 || r1_sq < 1e-4 || r2_sq < 1e-4) {
+        return false;
+    }
+    double ox = 0.0, oy = 0.0, oz = 0.0;
+    if (bone_origin_opt) {
+        if (!std::isfinite(bone_origin_opt[0]) || !std::isfinite(bone_origin_opt[1]) ||
+            !std::isfinite(bone_origin_opt[2])) {
+            return false;
+        }
+        ox = static_cast<double>(bone_origin_opt[0]);
+        oy = static_cast<double>(bone_origin_opt[1]);
+        oz = static_cast<double>(bone_origin_opt[2]);
+    }
+    const double px = static_cast<double>(bind_pt[0]);
+    const double py = static_cast<double>(bind_pt[1]);
+    const double pz = static_cast<double>(bind_pt[2]);
+    const double wx = bone_3x4[0] * px + bone_3x4[1] * py + bone_3x4[2] * pz + bone_3x4[3] + ox;
+    const double wy = bone_3x4[4] * px + bone_3x4[5] * py + bone_3x4[6] * pz + bone_3x4[7] + oy;
+    const double wz = bone_3x4[8] * px + bone_3x4[9] * py + bone_3x4[10] * pz + bone_3x4[11] + oz;
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) {
+        return false;
+    }
+    out_world[0] = static_cast<float>(wx);
+    out_world[1] = static_cast<float>(wy);
+    out_world[2] = static_cast<float>(wz);
+    return true;
+}
+
+bool build_hero_arm_only_skinning_matrices(const float* src_bones,
+                                           uint32_t bone_count,
+                                           const uint8_t* keep_mask,
+                                           const float world_delta[16],
+                                           const float elbow_world_orig[3],
+                                           const float* bone_origin_opt,
+                                           float* dst_bones) {
+    if (!src_bones || !keep_mask || !world_delta || !elbow_world_orig || !dst_bones ||
+        bone_count == 0u || bone_count > 1024u) {
+        return false;
+    }
+    for (int i : {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14}) {
+        if (!std::isfinite(world_delta[i])) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(elbow_world_orig[i])) {
+            return false;
+        }
+    }
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    if (bone_origin_opt) {
+        if (!std::isfinite(bone_origin_opt[0]) || !std::isfinite(bone_origin_opt[1]) ||
+            !std::isfinite(bone_origin_opt[2])) {
+            return false;
+        }
+        ox = bone_origin_opt[0];
+        oy = bone_origin_opt[1];
+        oz = bone_origin_opt[2];
+    }
+
+    float elbow_new[3]{};
+    transform_frostbite_point3(elbow_world_orig, world_delta, elbow_new);
+    if (!std::isfinite(elbow_new[0]) || !std::isfinite(elbow_new[1]) || !std::isfinite(elbow_new[2])) {
+        return false;
+    }
+    const float cx = elbow_new[0] - ox;
+    const float cy = elbow_new[1] - oy;
+    const float cz = elbow_new[2] - oz;
+
+    const float rx = world_delta[0], ry = world_delta[1], rz = world_delta[2];
+    const float ux = world_delta[4], uy = world_delta[5], uz = world_delta[6];
+    const float fx = world_delta[8], fy = world_delta[9], fz = world_delta[10];
+    const float tx = world_delta[12], ty = world_delta[13], tz = world_delta[14];
+
+    for (uint32_t b = 0; b < bone_count; ++b) {
+        float* dst = dst_bones + b * 12u;
+        if (keep_mask[b] == 0u) {
+            dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = cx;
+            dst[4] = 0.0f; dst[5] = 0.0f; dst[6] = 0.0f; dst[7] = cy;
+            dst[8] = 0.0f; dst[9] = 0.0f; dst[10] = 0.0f; dst[11] = cz;
+            continue;
+        }
+        const float* src = src_bones + b * 12u;
+        for (int col = 0; col < 3; ++col) {
+            const float bx = src[0 + col];
+            const float by = src[4 + col];
+            const float bz = src[8 + col];
+            dst[0 + col] = bx * rx + by * ux + bz * fx;
+            dst[4 + col] = bx * ry + by * uy + bz * fy;
+            dst[8 + col] = bx * rz + by * uz + bz * fz;
+        }
+        const float wx = src[3] + ox;
+        const float wy = src[7] + oy;
+        const float wz = src[11] + oz;
+        dst[3]  = wx * rx + wy * ux + wz * fx + tx - ox;
+        dst[7]  = wx * ry + wy * uy + wz * fy + ty - oy;
+        dst[11] = wx * rz + wy * uz + wz * fz + tz - oz;
+    }
+    return true;
+}
+
+namespace {
+
+struct Mat3d {
+    double m[3][3]{};
+};
+
+Mat3d mat3d_identity() {
+    Mat3d r{};
+    r.m[0][0] = 1.0;
+    r.m[1][1] = 1.0;
+    r.m[2][2] = 1.0;
+    return r;
+}
+
+Mat3d mat3d_mul(const Mat3d& a, const Mat3d& b) {
+    Mat3d out{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            out.m[r][c] = a.m[r][0] * b.m[0][c] +
+                          a.m[r][1] * b.m[1][c] +
+                          a.m[r][2] * b.m[2][c];
+        }
+    }
+    return out;
+}
+
+void mat3d_mul_vec(const Mat3d& a, const double v[3], double out[3]) {
+    out[0] = a.m[0][0] * v[0] + a.m[0][1] * v[1] + a.m[0][2] * v[2];
+    out[1] = a.m[1][0] * v[0] + a.m[1][1] * v[1] + a.m[1][2] * v[2];
+    out[2] = a.m[2][0] * v[0] + a.m[2][1] * v[1] + a.m[2][2] * v[2];
+}
+
+// Exact shortest-arc SO(3) rotation mapping unit vector `a` onto unit vector `b` with zero extra twist.
+Mat3d shortest_arc_rotation_mat3d(const double a[3], const double b[3]) {
+    const double c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (c > 0.999999) {
+        return mat3d_identity();
+    }
+    if (c < -0.999999) {
+        // 180-degree rotation around an orthogonal axis u: R = 2*u*u^T - I.
+        double ref[3] = {0.0, 1.0, 0.0};
+        if (std::fabs(a[1]) > 0.9) {
+            ref[0] = 1.0;
+            ref[1] = 0.0;
+        }
+        double u[3] = {
+            a[1] * ref[2] - a[2] * ref[1],
+            a[2] * ref[0] - a[0] * ref[2],
+            a[0] * ref[1] - a[1] * ref[0],
+        };
+        const double ulen = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        if (ulen < 1e-9) {
+            return mat3d_identity();
+        }
+        u[0] /= ulen;
+        u[1] /= ulen;
+        u[2] /= ulen;
+        Mat3d r{};
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                r.m[i][j] = 2.0 * u[i] * u[j] - ((i == j) ? 1.0 : 0.0);
+            }
+        }
+        return r;
+    }
+
+    const double vx = a[1] * b[2] - a[2] * b[1];
+    const double vy = a[2] * b[0] - a[0] * b[2];
+    const double vz = a[0] * b[1] - a[1] * b[0];
+    const double k = 1.0 / (1.0 + c);
+
+    // R = I + [v]_x + (1/(1+c)) * [v]_x^2
+    Mat3d r{};
+    r.m[0][0] = 1.0 + k * (-(vy * vy + vz * vz));
+    r.m[0][1] = -vz + k * (vx * vy);
+    r.m[0][2] =  vy + k * (vx * vz);
+    r.m[1][0] =  vz + k * (vx * vy);
+    r.m[1][1] = 1.0 + k * (-(vx * vx + vz * vz));
+    r.m[1][2] = -vx + k * (vy * vz);
+    r.m[2][0] = -vy + k * (vx * vz);
+    r.m[2][1] =  vx + k * (vy * vz);
+    r.m[2][2] = 1.0 + k * (-(vx * vx + vy * vy));
+    return r;
+}
+
+// Scales ONLY along unit axis `axis` by `axial_scale`, preserving unit thickness perpendicular to the bone.
+Mat3d axial_scale_mat3d(const double axis[3], double axial_scale) {
+    const double d = axial_scale - 1.0;
+    Mat3d s = mat3d_identity();
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            s.m[i][j] += d * axis[i] * axis[j];
+        }
+    }
+    return s;
+}
+
+// Applies world-space affine transform x' = Q * (x - pivot_orig) + pivot_new to a Frostbite 3x4 bone matrix
+// with exact GPU boneOrigin compensation.
+void apply_world_affine_to_frostbite_bone_3x4(const float src[12],
+                                              const Mat3d& q,
+                                              const double pivot_orig[3],
+                                              const double pivot_new[3],
+                                              const double bone_org[3],
+                                              float dst[12]) {
+    for (int col = 0; col < 3; ++col) {
+        const double bx = static_cast<double>(src[0 + col]);
+        const double by = static_cast<double>(src[4 + col]);
+        const double bz = static_cast<double>(src[8 + col]);
+        dst[0 + col] = static_cast<float>(q.m[0][0] * bx + q.m[0][1] * by + q.m[0][2] * bz);
+        dst[4 + col] = static_cast<float>(q.m[1][0] * bx + q.m[1][1] * by + q.m[1][2] * bz);
+        dst[8 + col] = static_cast<float>(q.m[2][0] * bx + q.m[2][1] * by + q.m[2][2] * bz);
+    }
+    const double dx = static_cast<double>(src[3])  + bone_org[0] - pivot_orig[0];
+    const double dy = static_cast<double>(src[7])  + bone_org[1] - pivot_orig[1];
+    const double dz = static_cast<double>(src[11]) + bone_org[2] - pivot_orig[2];
+    dst[3]  = static_cast<float>(q.m[0][0] * dx + q.m[0][1] * dy + q.m[0][2] * dz + pivot_new[0] - bone_org[0]);
+    dst[7]  = static_cast<float>(q.m[1][0] * dx + q.m[1][1] * dy + q.m[1][2] * dz + pivot_new[1] - bone_org[1]);
+    dst[11] = static_cast<float>(q.m[2][0] * dx + q.m[2][1] * dy + q.m[2][2] * dz + pivot_new[2] - bone_org[2]);
+}
+
+}  // namespace
+
+void compute_hero_shoulder_anchor_vr(const float shoulder_world_orig[3],
+                                     const float eye_world[3],
+                                     const float right_h[3],
+                                     const float back_h[3],
+                                     const float head_shift_world[3],
+                                     float upper_arm_len,
+                                     bool use_left_arm,
+                                     float out_shoulder_vr[3]) {
+    if (!shoulder_world_orig || !eye_world || !right_h || !back_h || !out_shoulder_vr) {
+        return;
+    }
+    const float hx = head_shift_world ? head_shift_world[0] : 0.0f;
+    const float hy = head_shift_world ? head_shift_world[1] : 0.0f;
+    const float hz = head_shift_world ? head_shift_world[2] : 0.0f;
+
+    const float raw_x = shoulder_world_orig[0] + hx;
+    const float raw_y = shoulder_world_orig[1] + hy;
+    const float raw_z = shoulder_world_orig[2] + hz;
+
+    const float rel_x = raw_x - eye_world[0];
+    const float rel_y = raw_y - eye_world[1];
+    const float rel_z = raw_z - eye_world[2];
+
+    const float scale = std::clamp(
+        (std::isfinite(upper_arm_len) && upper_arm_len > 0.05f) ? (upper_arm_len / 0.28f) : 1.0f,
+        0.35f, 1.35f);
+
+    float s_right = rel_x * right_h[0] + rel_y * right_h[1] + rel_z * right_h[2];
+    float s_up = rel_y;
+    float s_back = rel_x * back_h[0] + rel_y * back_h[1] + rel_z * back_h[2];
+
+    if (use_left_arm) {
+        s_right = std::clamp(s_right, -0.23f * scale, -0.16f * scale);
+    } else {
+        s_right = std::clamp(s_right, 0.16f * scale, 0.23f * scale);
+    }
+    s_up = std::clamp(s_up, -0.24f * scale, -0.20f * scale);
+    s_back = std::clamp(s_back, 0.12f * scale, 0.16f * scale);
+
+    out_shoulder_vr[0] = eye_world[0] + s_right * right_h[0] + s_back * back_h[0];
+    out_shoulder_vr[1] = eye_world[1] + s_up;
+    out_shoulder_vr[2] = eye_world[2] + s_right * right_h[2] + s_back * back_h[2];
+}
+
+bool build_hero_two_bone_ik_arm_skinning_matrices(const float* src_bones,
+                                                  uint32_t bone_count,
+                                                  const uint8_t* bone_roles,
+                                                  const float world_delta[16],
+                                                  const float shoulder_world_orig[3],
+                                                  const float elbow_world_orig[3],
+                                                  const float hand_world_orig[3],
+                                                  const float shoulder_vr_target[3],
+                                                  const float elbow_pole_hint[3],
+                                                  const float* bone_origin_opt,
+                                                  float* dst_bones,
+                                                  HeroTwoBoneIkDebug* out_dbg) {
+    if (!src_bones || !bone_roles || !world_delta || !shoulder_world_orig || !elbow_world_orig ||
+        !hand_world_orig || !shoulder_vr_target || !elbow_pole_hint || !dst_bones ||
+        bone_count == 0u || bone_count > 1024u) {
+        return false;
+    }
+    for (int i : {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14}) {
+        if (!std::isfinite(world_delta[i])) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(shoulder_world_orig[i]) || !std::isfinite(elbow_world_orig[i]) ||
+            !std::isfinite(hand_world_orig[i]) || !std::isfinite(shoulder_vr_target[i]) ||
+            !std::isfinite(elbow_pole_hint[i])) {
+            return false;
+        }
+    }
+    double bone_org[3] = {0.0, 0.0, 0.0};
+    if (bone_origin_opt) {
+        if (!std::isfinite(bone_origin_opt[0]) || !std::isfinite(bone_origin_opt[1]) ||
+            !std::isfinite(bone_origin_opt[2])) {
+            return false;
+        }
+        bone_org[0] = static_cast<double>(bone_origin_opt[0]);
+        bone_org[1] = static_cast<double>(bone_origin_opt[1]);
+        bone_org[2] = static_cast<double>(bone_origin_opt[2]);
+    }
+
+    const double s_orig[3] = {shoulder_world_orig[0], shoulder_world_orig[1], shoulder_world_orig[2]};
+    const double e_orig[3] = {elbow_world_orig[0],    elbow_world_orig[1],    elbow_world_orig[2]};
+    const double h_orig[3] = {hand_world_orig[0],     hand_world_orig[1],     hand_world_orig[2]};
+    const double s_vr[3]   = {shoulder_vr_target[0],  shoulder_vr_target[1],  shoulder_vr_target[2]};
+
+    const double u_orig[3] = {e_orig[0] - s_orig[0], e_orig[1] - s_orig[1], e_orig[2] - s_orig[2]};
+    const double f_orig[3] = {h_orig[0] - e_orig[0], h_orig[1] - e_orig[1], h_orig[2] - e_orig[2]};
+    const double l_upper = std::sqrt(u_orig[0] * u_orig[0] + u_orig[1] * u_orig[1] + u_orig[2] * u_orig[2]);
+    const double l_fore  = std::sqrt(f_orig[0] * f_orig[0] + f_orig[1] * f_orig[1] + f_orig[2] * f_orig[2]);
+    if (!std::isfinite(l_upper) || !std::isfinite(l_fore) ||
+        l_upper < 0.08 || l_upper > 0.80 || l_fore < 0.08 || l_fore > 0.80) {
+        return false;
+    }
+
+    // Column-vector 3x3 rotation of world_delta (row-vector LinearTransform).
+    Mat3d r_wd{};
+    r_wd.m[0][0] = world_delta[0]; r_wd.m[0][1] = world_delta[4]; r_wd.m[0][2] = world_delta[8];
+    r_wd.m[1][0] = world_delta[1]; r_wd.m[1][1] = world_delta[5]; r_wd.m[1][2] = world_delta[9];
+    r_wd.m[2][0] = world_delta[2]; r_wd.m[2][1] = world_delta[6]; r_wd.m[2][2] = world_delta[10];
+
+    float h_new_f[3]{};
+    transform_frostbite_point3(hand_world_orig, world_delta, h_new_f);
+    if (!std::isfinite(h_new_f[0]) || !std::isfinite(h_new_f[1]) || !std::isfinite(h_new_f[2])) {
+        return false;
+    }
+    const double h_new[3] = {h_new_f[0], h_new_f[1], h_new_f[2]};
+
+    // Solve 2-bone analytical IK triangle (s_eff, e_ik, h_new) with elbow bent toward pole_hint.
+    double v_sh[3] = {h_new[0] - s_vr[0], h_new[1] - s_vr[1], h_new[2] - s_vr[2]};
+    const double dist_sh = std::sqrt(v_sh[0] * v_sh[0] + v_sh[1] * v_sh[1] + v_sh[2] * v_sh[2]);
+    double dir[3]{};
+    if (dist_sh > 1e-4) {
+        dir[0] = v_sh[0] / dist_sh;
+        dir[1] = v_sh[1] / dist_sh;
+        dir[2] = v_sh[2] / dist_sh;
+    } else {
+        // Wrist practically touching shoulder: pick a safe downward-forward axis.
+        dir[0] = 0.0;
+        dir[1] = -1.0;
+        dir[2] = 0.0;
+    }
+
+    // Orthonormal pole normal perpendicular to shoulder->wrist axis `dir`.
+    double pole[3] = {elbow_pole_hint[0], elbow_pole_hint[1], elbow_pole_hint[2]};
+    const double dot_pd = pole[0] * dir[0] + pole[1] * dir[1] + pole[2] * dir[2];
+    double p_perp[3] = {
+        pole[0] - dot_pd * dir[0],
+        pole[1] - dot_pd * dir[1],
+        pole[2] - dot_pd * dir[2],
+    };
+    double plen = std::sqrt(p_perp[0] * p_perp[0] + p_perp[1] * p_perp[1] + p_perp[2] * p_perp[2]);
+    if (plen < 1e-4) {
+        double ref[3] = {0.0, 1.0, 0.0};
+        if (std::fabs(dir[1]) > 0.9) {
+            ref[0] = 1.0;
+            ref[1] = 0.0;
+        }
+        p_perp[0] = dir[1] * ref[2] - dir[2] * ref[1];
+        p_perp[1] = dir[2] * ref[0] - dir[0] * ref[2];
+        p_perp[2] = dir[0] * ref[1] - dir[1] * ref[0];
+        plen = std::sqrt(p_perp[0] * p_perp[0] + p_perp[1] * p_perp[1] + p_perp[2] * p_perp[2]);
+    }
+    if (plen < 1e-6) {
+        return false;
+    }
+    p_perp[0] /= plen;
+    p_perp[1] /= plen;
+    p_perp[2] /= plen;
+
+    const double l_min = std::max(std::fabs(l_upper - l_fore) + 0.03, 0.06);
+    const double l_max = l_upper + l_fore;
+    const double kMaxStretch = 1.38;
+
+    double s_eff[3] = {s_vr[0], s_vr[1], s_vr[2]};
+    double e_ik[3]{};
+
+    if (dist_sh <= l_max * 0.995) {
+        const double d_eff = std::max(dist_sh, l_min);
+        if (dist_sh < l_min) {
+            // Very compressed wrist near shoulder: pull shoulder slightly back along -dir
+            // while keeping h_new 100% locked to the weapon.
+            s_eff[0] = h_new[0] - dir[0] * d_eff;
+            s_eff[1] = h_new[1] - dir[1] * d_eff;
+            s_eff[2] = h_new[2] - dir[2] * d_eff;
+        }
+        const double x = (l_upper * l_upper + d_eff * d_eff - l_fore * l_fore) / (2.0 * d_eff);
+        const double h_sq = std::max(0.0, l_upper * l_upper - x * x);
+        const double h = std::sqrt(h_sq);
+        e_ik[0] = s_eff[0] + x * dir[0] + h * p_perp[0];
+        e_ik[1] = s_eff[1] + x * dir[1] + h * p_perp[1];
+        e_ik[2] = s_eff[2] + x * dir[2] + h * p_perp[2];
+    } else {
+        // Extended reach: share gentle axial stretch evenly across upper arm + forearm up to 1.38x,
+        // keeping a subtle natural elbow micro-bend so orientation stays smooth without popping.
+        const double d_clamped = std::min(dist_sh, l_max * kMaxStretch);
+        const double stretch = d_clamped / l_max;
+        s_eff[0] = h_new[0] - dir[0] * d_clamped;
+        s_eff[1] = h_new[1] - dir[1] * d_clamped;
+        s_eff[2] = h_new[2] - dir[2] * d_clamped;
+        const double micro_bend = 0.015 * l_upper;
+        e_ik[0] = s_eff[0] + dir[0] * (l_upper * stretch) + p_perp[0] * micro_bend;
+        e_ik[1] = s_eff[1] + dir[1] * (l_upper * stretch) + p_perp[1] * micro_bend;
+        e_ik[2] = s_eff[2] + dir[2] * (l_upper * stretch) + p_perp[2] * micro_bend;
+    }
+
+    const double f_new[3] = {h_new[0] - e_ik[0], h_new[1] - e_ik[1], h_new[2] - e_ik[2]};
+    const double u_new[3] = {e_ik[0] - s_eff[0], e_ik[1] - s_eff[1], e_ik[2] - s_eff[2]};
+    const double l_fore_eff = std::sqrt(f_new[0] * f_new[0] + f_new[1] * f_new[1] + f_new[2] * f_new[2]);
+    const double l_upper_eff = std::sqrt(u_new[0] * u_new[0] + u_new[1] * u_new[1] + u_new[2] * u_new[2]);
+    if (l_fore_eff < 1e-4 || l_upper_eff < 1e-4) {
+        return false;
+    }
+
+    const double f_new_dir[3] = {f_new[0] / l_fore_eff, f_new[1] / l_fore_eff, f_new[2] / l_fore_eff};
+    const double u_new_dir[3] = {u_new[0] / l_upper_eff, u_new[1] / l_upper_eff, u_new[2] / l_upper_eff};
+
+    // ForeArm transform: start from R_wd (matches Hand/Wrist twist 1:1!) and apply pure shortest-arc
+    // swing onto f_new_dir (zero wrist twist/pinch) + axial-only length match.
+    double f_wd[3]{};
+    mat3d_mul_vec(r_wd, f_orig, f_wd);
+    const double f_wd_len = std::sqrt(f_wd[0] * f_wd[0] + f_wd[1] * f_wd[1] + f_wd[2] * f_wd[2]);
+    if (f_wd_len < 1e-5) {
+        return false;
+    }
+    const double f_wd_dir[3] = {f_wd[0] / f_wd_len, f_wd[1] / f_wd_len, f_wd[2] / f_wd_len};
+    const double cos_wrist = std::clamp(
+        f_wd_dir[0] * f_new_dir[0] + f_wd_dir[1] * f_new_dir[1] + f_wd_dir[2] * f_new_dir[2],
+        -1.0, 1.0);
+    const double wrist_swing_deg = std::acos(cos_wrist) * (180.0 / 3.14159265358979323846);
+    const Mat3d r_swing_fore = shortest_arc_rotation_mat3d(f_wd_dir, f_new_dir);
+    const Mat3d r_fore_total = mat3d_mul(r_swing_fore, r_wd);
+    const double scale_fore = std::clamp(l_fore_eff / l_fore, 0.50, 1.50);
+    const Mat3d q_fore = mat3d_mul(axial_scale_mat3d(f_new_dir, scale_fore), r_fore_total);
+
+    // Distal wrist/cuff bridge (kHeroBoneForeArmDistal, e.g. RightForeArmRoll1/RightWrist):
+    // Half-angle swing between Hand (r_wd) and ForeArm (r_fore_total) pivoted at the exact wrist
+    // joint (h_orig -> h_new), cutting extreme wrist bends in half to eliminate shirt-cuff gaps
+    // and linear-blend-skinning wrist collapse on loose-cuffed outfits (e.g. Han Solo).
+    double mid_dir[3] = {
+        f_wd_dir[0] + f_new_dir[0],
+        f_wd_dir[1] + f_new_dir[1],
+        f_wd_dir[2] + f_new_dir[2],
+    };
+    double mid_len = std::sqrt(mid_dir[0] * mid_dir[0] + mid_dir[1] * mid_dir[1] + mid_dir[2] * mid_dir[2]);
+    if (mid_len < 1e-4) {
+        double ref_m[3] = {u_new_dir[0], u_new_dir[1], u_new_dir[2]};
+        const double d_rm = ref_m[0] * f_wd_dir[0] + ref_m[1] * f_wd_dir[1] + ref_m[2] * f_wd_dir[2];
+        mid_dir[0] = ref_m[0] - d_rm * f_wd_dir[0];
+        mid_dir[1] = ref_m[1] - d_rm * f_wd_dir[1];
+        mid_dir[2] = ref_m[2] - d_rm * f_wd_dir[2];
+        mid_len = std::sqrt(mid_dir[0] * mid_dir[0] + mid_dir[1] * mid_dir[1] + mid_dir[2] * mid_dir[2]);
+        if (mid_len < 1e-4) {
+            double ax[3] = {0.0, 1.0, 0.0};
+            if (std::fabs(f_wd_dir[1]) > 0.9) {
+                ax[0] = 1.0;
+                ax[1] = 0.0;
+            }
+            mid_dir[0] = f_wd_dir[1] * ax[2] - f_wd_dir[2] * ax[1];
+            mid_dir[1] = f_wd_dir[2] * ax[0] - f_wd_dir[0] * ax[2];
+            mid_dir[2] = f_wd_dir[0] * ax[1] - f_wd_dir[1] * ax[0];
+            mid_len = std::sqrt(mid_dir[0] * mid_dir[0] + mid_dir[1] * mid_dir[1] + mid_dir[2] * mid_dir[2]);
+        }
+    }
+    if (mid_len > 1e-6) {
+        mid_dir[0] /= mid_len;
+        mid_dir[1] /= mid_len;
+        mid_dir[2] /= mid_len;
+    } else {
+        mid_dir[0] = f_new_dir[0];
+        mid_dir[1] = f_new_dir[1];
+        mid_dir[2] = f_new_dir[2];
+    }
+    const Mat3d r_swing_distal = shortest_arc_rotation_mat3d(f_wd_dir, mid_dir);
+    const Mat3d r_distal_total = mat3d_mul(r_swing_distal, r_wd);
+    const double scale_distal = 0.5 * (1.0 + scale_fore);
+    const Mat3d q_distal = mat3d_mul(axial_scale_mat3d(mid_dir, scale_distal), r_distal_total);
+
+    // UpperArm transform: start from r_fore_total (matches ForeArm elbow crease 1:1!) and apply pure
+    // shortest-arc hinge swing onto u_new_dir (zero elbow twist/pinch) + axial-only length match.
+    double u_ref[3]{};
+    mat3d_mul_vec(r_fore_total, u_orig, u_ref);
+    const double u_ref_len = std::sqrt(u_ref[0] * u_ref[0] + u_ref[1] * u_ref[1] + u_ref[2] * u_ref[2]);
+    if (u_ref_len < 1e-5) {
+        return false;
+    }
+    const double u_ref_dir[3] = {u_ref[0] / u_ref_len, u_ref[1] / u_ref_len, u_ref[2] / u_ref_len};
+    const Mat3d r_swing_upper = shortest_arc_rotation_mat3d(u_ref_dir, u_new_dir);
+    const Mat3d r_upper_total = mat3d_mul(r_swing_upper, r_fore_total);
+    const double scale_upper = std::clamp(l_upper_eff / l_upper, 0.50, 1.50);
+    const Mat3d q_upper = mat3d_mul(axial_scale_mat3d(u_new_dir, scale_upper), r_upper_total);
+
+    const float cx = static_cast<float>(s_eff[0] - bone_org[0]);
+    const float cy = static_cast<float>(s_eff[1] - bone_org[1]);
+    const float cz = static_cast<float>(s_eff[2] - bone_org[2]);
+
+    for (uint32_t b = 0; b < bone_count; ++b) {
+        const float* src = src_bones + b * 12u;
+        float* dst = dst_bones + b * 12u;
+        const uint8_t role = bone_roles[b];
+        if (role == kHeroBoneCollapse) {
+            dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = cx;
+            dst[4] = 0.0f; dst[5] = 0.0f; dst[6] = 0.0f; dst[7] = cy;
+            dst[8] = 0.0f; dst[9] = 0.0f; dst[10] = 0.0f; dst[11] = cz;
+        } else if (role == kHeroBoneUpperArm) {
+            apply_world_affine_to_frostbite_bone_3x4(src, q_upper, e_orig, e_ik, bone_org, dst);
+        } else if (role == kHeroBoneForeArm) {
+            apply_world_affine_to_frostbite_bone_3x4(src, q_fore, h_orig, h_new, bone_org, dst);
+        } else if (role == kHeroBoneForeArmDistal) {
+            apply_world_affine_to_frostbite_bone_3x4(src, q_distal, h_orig, h_new, bone_org, dst);
+        } else {
+            // kHeroBoneHand (and any legacy non-zero mask): rigid world_delta locked to weapon grip.
+            apply_world_affine_to_frostbite_bone_3x4(src, r_wd, h_orig, h_new, bone_org, dst);
+        }
+    }
+
+    if (out_dbg) {
+        out_dbg->shoulder_eff[0] = static_cast<float>(s_eff[0]);
+        out_dbg->shoulder_eff[1] = static_cast<float>(s_eff[1]);
+        out_dbg->shoulder_eff[2] = static_cast<float>(s_eff[2]);
+        out_dbg->elbow_ik[0] = static_cast<float>(e_ik[0]);
+        out_dbg->elbow_ik[1] = static_cast<float>(e_ik[1]);
+        out_dbg->elbow_ik[2] = static_cast<float>(e_ik[2]);
+        out_dbg->hand_new[0] = static_cast<float>(h_new[0]);
+        out_dbg->hand_new[1] = static_cast<float>(h_new[1]);
+        out_dbg->hand_new[2] = static_cast<float>(h_new[2]);
+        out_dbg->scale_upper = static_cast<float>(scale_upper);
+        out_dbg->scale_fore = static_cast<float>(scale_fore);
+        out_dbg->wrist_swing_deg = static_cast<float>(wrist_swing_deg);
+    }
+    return true;
 }
 
 }  // namespace swbf2vr::math

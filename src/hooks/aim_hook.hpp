@@ -25,6 +25,7 @@ using AimPoseProvider = std::function<bool(AimSourceSample& out_sample)>;
 struct HeadAimState {
     bool active = false;
     bool live = false;
+    bool gameplay_active = false;
     bool is_hand = false;
     bool hand_tracked = false;
     float applied_yaw = 0.0f;
@@ -45,6 +46,9 @@ bool install_aim_hook(AimPoseProvider provider);
 void remove_aim_hook();
 void set_head_aim_active(bool active);
 void disable_aim_for_process_exit_lockfree();
+// Lock-free check whether Frostbite's AimAssist::update ticked recently (true during live
+// infantry/hero gameplay even in aim_mode=off, false on Victory/Defeat/Pause/Pre-Spawn).
+bool is_gameplay_aim_active(uint64_t max_age_ms = 200ull);
 // Smooth-turn stick speed ceiling (deg/s) so Frostbite turn acceleration stays predictable in VR.
 void set_max_turn_speed(float deg_per_s);
 float cap_turn(float yaw_delta, float dt_s, float max_deg_per_s);

@@ -254,6 +254,14 @@ std::string format_item_value(VrMenuItemId id, const VrMenuDisplayState& st) {
         case VrMenuItemId::HeightOffset:
             std::snprintf(buf, sizeof(buf), "%+.2f m", c.height_offset_m);
             return buf;
+        case VrMenuItemId::Force1pHeroes:
+            return c.vr_force_1p_heroes ? "ON" : "OFF";
+        case VrMenuItemId::Hero1pFwd:
+            std::snprintf(buf, sizeof(buf), "%+.0f cm", c.hero_1p_fwd_m * 100.0f);
+            return buf;
+        case VrMenuItemId::Hero1pUp:
+            std::snprintf(buf, sizeof(buf), "%+.0f cm", c.hero_1p_up_m * 100.0f);
+            return buf;
         case VrMenuItemId::VrHud:
             return c.vr_hud ? "ON" : "OFF";
         case VrMenuItemId::VrHudScale:
@@ -265,6 +273,9 @@ std::string format_item_value(VrMenuItemId id, const VrMenuDisplayState& st) {
         case VrMenuItemId::ReticleStyle:
             if (!c.vr_reticle) return "OFF";
             return (c.reticle_style == "dot") ? "Center Dot" : "Crosshair";
+        case VrMenuItemId::ReticleScale:
+            std::snprintf(buf, sizeof(buf), "%.0f%%", c.reticle_scale * 100.0f);
+            return buf;
         case VrMenuItemId::MeleeGesture:
             return c.vr_melee_gesture ? "ON" : "OFF";
         case VrMenuItemId::CoolingGesture:
@@ -316,10 +327,14 @@ const char* VrMenu::item_label(VrMenuItemId id) {
         case VrMenuItemId::TwoHandedGrip:   return "Two-Handed Grip";
         case VrMenuItemId::LeftHanded:      return "Left-Handed";
         case VrMenuItemId::HeightOffset:    return "Height Offset";
+        case VrMenuItemId::Force1pHeroes:   return "Hero/3P -> 1P";
+        case VrMenuItemId::Hero1pFwd:       return "Hero 1P Fwd";
+        case VrMenuItemId::Hero1pUp:        return "Hero 1P Up";
         case VrMenuItemId::VrHud:           return "VR HUD";
         case VrMenuItemId::VrHudScale:      return "HUD Scale";
         case VrMenuItemId::VrHudOpacity:    return "HUD Opacity";
         case VrMenuItemId::ReticleStyle:    return "Reticle";
+        case VrMenuItemId::ReticleScale:    return "Reticle Scale";
         case VrMenuItemId::MeleeGesture:    return "Melee Swing";
         case VrMenuItemId::CoolingGesture:  return "Cooling Tap";
         case VrMenuItemId::HapticScale:     return "Haptics";
@@ -504,15 +519,17 @@ bool VrMenu::render_if_needed(const VrMenuDisplayState& state, uint64_t now_ms) 
                   state.cfg.horizon_lock ? 1 : 0);
     std::string sig = sig_buf;
     {
-        char extra[160]{};
-        std::snprintf(extra, sizeof(extra), "|g%.2f,%.2f,%.2f,%.0f,%d,%d,%d,%.2f,%.2f,%.2f,%.0f,%d|%s|hs%.2f|ho%.2f",
+        char extra[224]{};
+        std::snprintf(extra, sizeof(extra), "|g%.2f,%.2f,%.2f,%.0f,%d,%d,%d,%.2f,%.2f,%.2f,%.0f,%d|%s|hs%.2f|ho%.2f|rs%.2f|h1p%d,%.2f,%.2f",
                       state.cfg.grip_right_m, state.cfg.grip_up_m,
                       state.cfg.grip_forward_m, state.cfg.hand_pitch_offset_deg, state.cfg.weapon_smoothing,
                       state.cfg.thumbrest_dpad ? 1 : 0, state.cfg.fire_from_gun ? 1 : 0,
                       state.cfg.muzzle_forward_m, state.cfg.muzzle_up_m, state.cfg.muzzle_right_m,
                       state.cfg.turn_speed_deg,
-                      state.weapon_own ? 1 : (state.weapon_pending ? 2 : 0),
-                      state.cfg.locomotion_mode.c_str(), state.cfg.vr_hud_scale, state.cfg.vr_hud_opacity);
+                      state.weapon_pending ? 2 : (state.weapon_own ? 1 : 0),
+                      state.cfg.locomotion_mode.c_str(), state.cfg.vr_hud_scale, state.cfg.vr_hud_opacity,
+                      state.cfg.reticle_scale,
+                      state.cfg.vr_force_1p_heroes ? 1 : 0, state.cfg.hero_1p_fwd_m, state.cfg.hero_1p_up_m);
         sig += state.weapon;
         sig += extra;
     }

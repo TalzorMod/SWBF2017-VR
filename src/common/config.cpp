@@ -169,7 +169,7 @@ void apply_kv(const std::string& key, const std::string& val, Config& cfg) {
     } else if (k == "vr_reticle") {
         cfg.vr_reticle = parse_bool(val, cfg.vr_reticle);
     } else if (k == "reticle_scale") {
-        cfg.reticle_scale = std::clamp(parse_float(val, cfg.reticle_scale), 0.25f, 2.0f);
+        cfg.reticle_scale = std::clamp(parse_float(val, cfg.reticle_scale), 0.15f, 2.0f);
     } else if (k == "reticle_depth_m") {
         cfg.reticle_depth_m = std::clamp(parse_float(val, cfg.reticle_depth_m), 1.0f, 100.0f);
     } else if (k == "auto_first_person") {
@@ -235,11 +235,18 @@ void apply_kv(const std::string& key, const std::string& val, Config& cfg) {
     } else if (k == "muzzle_up_m") {
         cfg.muzzle_up_m = std::clamp(parse_float(val, cfg.muzzle_up_m), -0.30f, 0.30f);
     } else if (k == "weapon_smoothing") {
-        cfg.weapon_smoothing = static_cast<int>(std::clamp(parse_float(val, static_cast<float>(cfg.weapon_smoothing)), 0.0f, 3.0f));
+        cfg.weapon_smoothing = static_cast<int>(std::lround(
+            std::clamp(parse_float(val, static_cast<float>(cfg.weapon_smoothing)), 0.0f, 3.0f)));
     } else if (k == "two_handed_grip") {
         cfg.two_handed_grip = parse_bool(val, cfg.two_handed_grip);
     } else if (k == "height_offset_m") {
         cfg.height_offset_m = std::clamp(parse_float(val, cfg.height_offset_m), -0.60f, 0.60f);
+    } else if (k == "vr_force_1p_heroes") {
+        cfg.vr_force_1p_heroes = parse_bool(val, cfg.vr_force_1p_heroes);
+    } else if (k == "hero_1p_fwd_m") {
+        cfg.hero_1p_fwd_m = std::clamp(parse_float(val, cfg.hero_1p_fwd_m), -0.20f, 0.60f);
+    } else if (k == "hero_1p_up_m") {
+        cfg.hero_1p_up_m = std::clamp(parse_float(val, cfg.hero_1p_up_m), -0.30f, 0.50f);
     } else if (k == "reticle_style") {
         const std::string low = to_lower(trim(val));
         if (low == "crosshair" || low == "dot") {
@@ -449,6 +456,9 @@ std::string format_default_ini(const Config& cfg) {
         << "weapon_smoothing = " << cfg.weapon_smoothing << "\n"
         << "two_handed_grip = " << (cfg.two_handed_grip ? 1 : 0) << "\n"
         << "height_offset_m = " << cfg.height_offset_m << "\n"
+        << "vr_force_1p_heroes = " << (cfg.vr_force_1p_heroes ? 1 : 0) << "\n"
+        << "hero_1p_fwd_m = " << cfg.hero_1p_fwd_m << "\n"
+        << "hero_1p_up_m = " << cfg.hero_1p_up_m << "\n"
         << "reticle_style = " << cfg.reticle_style << "\n"
         << "vr_melee_gesture = " << (cfg.vr_melee_gesture ? 1 : 0) << "\n"
         << "vr_cooling_gesture = " << (cfg.vr_cooling_gesture ? 1 : 0) << "\n\n"
@@ -547,6 +557,9 @@ Config load(const std::filesystem::path& ini_path) {
     apply_env_override("SWBF2VR_WEAPON_SMOOTHING", "weapon_smoothing", cfg);
     apply_env_override("SWBF2VR_TWO_HANDED_GRIP", "two_handed_grip", cfg);
     apply_env_override("SWBF2VR_HEIGHT_OFFSET_M", "height_offset_m", cfg);
+    apply_env_override("SWBF2VR_VR_FORCE_1P_HEROES", "vr_force_1p_heroes", cfg);
+    apply_env_override("SWBF2VR_HERO_1P_FWD_M", "hero_1p_fwd_m", cfg);
+    apply_env_override("SWBF2VR_HERO_1P_UP_M", "hero_1p_up_m", cfg);
     apply_env_override("SWBF2VR_RETICLE_STYLE", "reticle_style", cfg);
     apply_env_override("SWBF2VR_VR_MELEE_GESTURE", "vr_melee_gesture", cfg);
     apply_env_override("SWBF2VR_VR_COOLING_GESTURE", "vr_cooling_gesture", cfg);

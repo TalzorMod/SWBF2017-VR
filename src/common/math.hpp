@@ -193,7 +193,8 @@ Vec3 compute_muzzle_in_aim_space(const FirstPersonWeaponDelta& delta,
                                  float right_m,
                                  float up_m,
                                  float forward_m,
-                                 float world_scale = 1.0f);
+                                 float world_scale = 1.0f,
+                                 bool is_hero_3p_blaster = false);
 
 // Scale an eye render size, then shrink proportionally if either side exceeds max_w / max_h
 // (e.g. Pimax Crystal Super >4096 px vs Frostbite 4096 px native RT cap), snapped to 8 px.
@@ -208,6 +209,175 @@ void rotate_move_to_aim_frame(float& x, float& y, float head_yaw_rad, float aim_
 // Clamps locked 6DOF hand-from-head offset to a body-safe 1P reach envelope so extending the arm
 // completely forward/sideways never pulls Frostbite's 141-bone 1P soldier torso out in front of view.
 Vec3 clamp_locked_hand_offset(const Vec3& hand_from_head_raw, float hand_y_bias, float world_scale);
+
+// Removes Frostbite's over-the-shoulder horizontal pivot shift (aimSim+0x460 - aimSim+0x230)
+// from render_state's 3P chase pivot so VR 1st-person Hero/Reinforcement cameras sit dead-center
+// on the character's head/spine rather than on the left/right shoulder, preserving exact Y height
+// and smooth render-frame interpolation (rotating by render_yaw - sim_yaw per 0x1416DF51C).
+void remove_third_person_shoulder_offset(const float target_pos[3],
+                                         float shift_x,
+                                         float shift_z,
+                                         float sim_yaw_rad,
+                                         float render_yaw_rad,
+                                         float out_centered_pos[3]);
+
+// Converts Frostbite's 3rd-person character chase camera (SoldierThirdPersonCamera) into a 1st-person
+// head/visor camera anchored directly on the character's target pivot (heroes, reinforcements, 3P units).
+// Uses Frostbite row-major basis: row 1 = up, row 2 = back (forward = -row 2).
+bool compute_third_person_to_first_person_pos(const float cam_tf[16],
+                                              const float target_pos[3],
+                                              float fwd_m,
+                                              float up_m,
+                                              float out_pos[3]);
+
+// Computes the right-handed orthonormal world-space basis [right(3), up(3), back(3)] of a Hero's
+// 3P hand/fist from live joint world positions (wrist, elbow, and optional finger MCP knuckles):
+//   - fwd   = palm direction (wrist -> middle knuckle, fallback midpoint(index,pinky), fallback forearm)
+//   - up    = thumb-up axis across the knuckles (pinky -> index, fallback pinky/wrist -> thumb),
+//             orthogonalized against fwd (same right-handed convention for both Right and Left hands)
+//   - back  = -fwd
+//   - right = cross(up, back)   (det == +1.0, exact SO(3))
+// Used for melee/lightsaber/Force Heroes so the 3P fist + weapon rotate rigidly into the VR
+// controller's upright thumb-on-top frame instead of inheriting awkward downward/sideways 3P stances.
+bool compute_hero_hand_fist_basis(const float hand_world[3],
+                                  const float elbow_world[3],
+                                  const float* index_world_opt,
+                                  const float* middle_world_opt,
+                                  const float* pinky_world_opt,
+                                  const float* thumb_world_opt,
+                                  float out_basis_rows[9]);
+
+// Composes a world-space rigid 4x4 LinearTransform delta M (row-vector: p_new = p_old * M)
+// directly from a live same-snapshot 3P hand pose (src_pos, src_basis_rows [right,up,back])
+// into a target VR hand pose (dst_pos, dst_basis_rows [right,up,back]).
+// Used inside MultiTransform/AnimBoneOutput/MRC hooks so the saber bone (Wep_Root) and hand
+// fingers always transform from the exact same skeleton snapshot with 0 mm (R_w - I)*delta drift.
+bool compose_rigid_delta_from_bases(const float src_pos[3],
+                                    const float src_basis_rows[9],
+                                    const float dst_pos[3],
+                                    const float dst_basis_rows[9],
+                                    float out_world_delta[16]);
+
+// Computes the world-space rigid delta matrix M_world_delta (row-major 4x4, p_new = p_old * M_world_delta)
+// that moves a 3rd-person Hero/Reinforcement weapon from its original Frostbite world pivot (orig_weapon_pos)
+// into the player's live 6DOF VR hand (or comfortable lower-right/left 1P view in Head-Aim), rotating
+// around the grip pivot by the live display-time hand orientation delta relative to base_transform
+// (or relative to orig_hand_basis_opt for melee/lightsaber Heroes whose 3P fist sits at an arbitrary
+// downward/sideways idle angle). Optionally outputs the target world hand position and target VR
+// hand orientation basis rows [right(3), up(3), back(3)].
+bool compute_third_person_weapon_mesh_delta(const float base_transform[16],
+                                            const FirstPersonWeaponDelta& delta,
+                                            const float orig_weapon_pos[3],
+                                            float world_scale,
+                                            float out_world_delta[16],
+                                            float out_target_pos[3] = nullptr,
+                                            const float* orig_hand_basis_opt = nullptr,
+                                            float out_vr_basis_rows[9] = nullptr);
+
+// Pure bit-scan index math matching Frostbite's power-of-2 chunked ModelHandle pool (0x140D405F0).
+// Returns false if handle < 2 or out of plausible pool bounds.
+bool compute_frostbite_handle_pool_slot(uint32_t handle, uint32_t& out_bucket, uint32_t& out_local_idx);
+
+// Computes the exact world-space center of a Frostbite MeshInstance from its live local AABB
+// (mesh_inst+0x00 min, +0x10 max, updated per frame in MeshModel::CurTransform space by 0x140E69C20)
+// and MeshModel::CurTransform (+0x130). Rejects uninitialized, inverted, degenerate, or huge AABBs.
+bool compute_mesh_instance_aabb_world_center(const float aabb_min[3],
+                                             const float aabb_max[3],
+                                             const float mesh_tf[16],
+                                             float out_world_center[3],
+                                             float out_size[3] = nullptr);
+
+// Transforms a bind-pose axis-aligned bounding box [part_min, part_max] by a Frostbite 3x4 row-major
+// skinning bone matrix (12 floats: row0=(m00,m01,m02,tx), row1=(m10,m11,m12,ty), row2=(m20,m21,m22,tz),
+// verified at 0x1403F3170 & 0x140E6A204) and optional world origin offset, writing the exact transformed
+// world-space AABB [out_min, out_max]. Returns false on degenerate/non-finite inputs.
+bool transform_aabb_by_frostbite_bone_3x4(const float part_min[3],
+                                          const float part_max[3],
+                                          const float bone_3x4[12],
+                                          const float* bone_origin_opt,
+                                          float out_min[3],
+                                          float out_max[3]);
+
+// Transforms a bind-pose point (e.g. SkeletonAsset::ModelPose[b].trans) by a live Frostbite 3x4
+// GPU skinning matrix (+ optional bone origin) to recover the exact live world-space joint position.
+bool transform_point_by_frostbite_bone_3x4(const float bind_pt[3],
+                                           const float bone_3x4[12],
+                                           const float* bone_origin_opt,
+                                           float out_world[3]);
+
+// Per-bone role mask for Hero 3P -> 1P arm reveal skinning:
+//   0 = Collapse to shoulder joint (Head/Hair/Neck/Spine/Clavicle/Legs/Off-hand)
+//   1 = UpperArm (RightArm + RightArmRoll*): 2-bone analytical IK from VR shoulder to IK elbow
+//   2 = ForeArm (RightForeArm + proximal roll): 2-bone analytical IK from IK elbow to 6DOF wrist
+//   3 = Hand (RightHand + all fingers/grip): rigid world_delta (millimeter-locked to 6DOF weapon)
+//   4 = ForeArmDistal (distal RightForeArmRoll1/RightWrist near wrist cuff): half-angle swing bridge
+//       between ForeArm and Hand pivoted at the exact wrist seam to eliminate cuff/wrist gap & LBS pinch
+enum HeroArmBoneRole : uint8_t {
+    kHeroBoneCollapse = 0u,
+    kHeroBoneUpperArm = 1u,
+    kHeroBoneForeArm = 2u,
+    kHeroBoneHand = 3u,
+    kHeroBoneForeArmDistal = 4u,
+};
+
+struct HeroTwoBoneIkDebug {
+    float shoulder_eff[3]{};
+    float elbow_ik[3]{};
+    float hand_new[3]{};
+    float scale_upper = 1.0f;
+    float scale_fore = 1.0f;
+    float wrist_swing_deg = 0.0f;
+};
+
+// Computes the anatomical VR shoulder socket anchor from the Hero's live 3P shoulder joint +
+// roomscale head offset, clamped gently relative to eye_world in the horizontal torso basis so
+// violent 3P animations never poke the shoulder into the 0.12m near clip plane or detach behind.
+void compute_hero_shoulder_anchor_vr(const float shoulder_world_orig[3],
+                                     const float eye_world[3],
+                                     const float right_h[3],
+                                     const float back_h[3],
+                                     const float head_shift_world[3],
+                                     float upper_arm_len,
+                                     bool use_left_arm,
+                                     float out_shoulder_vr[3]);
+
+// Builds per-view Hero 1P arm-only GPU skinning matrices for the character's 3P body MeshModel:
+// - Kept weapon-hand + forearm bones (keep_mask[b] != 0) are rigidly transformed by world_delta
+//   so the Hero's real fingers stay millimeter-locked to the 6DOF weapon grip & trigger.
+// - All other body/head/neck/torso/leg bones (keep_mask[b] == 0) are collapsed to scale=0 at the
+//   single transformed elbow joint (world_delta * elbow_world_orig), discarding all head/torso/leg
+//   triangles as zero-area while smoothly capping the forearm sleeve closed at the elbow with zero
+//   stretched triangles. Preserves exact GPU bone-origin compensation when bone_origin_opt != nullptr.
+bool build_hero_arm_only_skinning_matrices(const float* src_bones,
+                                           uint32_t bone_count,
+                                           const uint8_t* keep_mask,
+                                           const float world_delta[16],
+                                           const float elbow_world_orig[3],
+                                           const float* bone_origin_opt,
+                                           float* dst_bones);
+
+// Builds per-view Hero 1P full connected-arm (UpperArm + ForeArm + Hand/Fingers) GPU skinning
+// matrices using analytical 2-bone Law-of-Cosines IK from the player's VR shoulder to the 6DOF
+// weapon wrist:
+// - Hand/finger bones (role == kHeroBoneHand) move rigidly by world_delta (exact weapon grip lock).
+// - ForeArm bones (role == kHeroBoneForeArm) connect E_ik -> H_new via pure shortest-arc swing from
+//   the forearm's world_delta orientation (zero wrist twist/candy-wrapper pinch, exact wrist seam).
+// - UpperArm bones (role == kHeroBoneUpperArm) connect S_eff -> E_ik via pure shortest-arc swing
+//   from the forearm's IK orientation (zero elbow twist pinch, exact elbow & shoulder seams).
+// - All non-arm bones (role == kHeroBoneCollapse) collapse to scale=0 at S_eff (clean shoulder cap
+//   outside peripheral FOV, zero head/hair/torso clipping, full-body shadows preserved in cascades).
+bool build_hero_two_bone_ik_arm_skinning_matrices(const float* src_bones,
+                                                  uint32_t bone_count,
+                                                  const uint8_t* bone_roles,
+                                                  const float world_delta[16],
+                                                  const float shoulder_world_orig[3],
+                                                  const float elbow_world_orig[3],
+                                                  const float hand_world_orig[3],
+                                                  const float shoulder_vr_target[3],
+                                                  const float elbow_pole_hint[3],
+                                                  const float* bone_origin_opt,
+                                                  float* dst_bones,
+                                                  HeroTwoBoneIkDebug* out_dbg = nullptr);
 
 struct CameraComfortOutput {
     bool active = false;             // True while death/ragdoll/knockdown comfort stabilization is engaged

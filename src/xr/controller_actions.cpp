@@ -287,9 +287,13 @@ uint16_t StickDpadProcessor::process(ControllerState& state, bool enabled, bool 
     }
     constexpr float kPress = 0.60f;
     constexpr float kRelease = 0.35f;
-    float& sx = swap_sticks ? state.move_x : state.look_x;
-    float& sy = swap_sticks ? state.move_y : state.look_y;
-    const bool modifier = state.menu || state.thumbrest[swap_sticks ? 1 : 0];
+    // When left-handed stick swap is active on a controller without capacitive thumbrests
+    // (e.g. PSVR2 Sense on KRVR), Menu sits on the left controller so route D-pad via the
+    // right stick (look_x/y) to avoid forcing one-thumb Menu + Left Stick chords.
+    const bool use_left_stick = swap_sticks && state.thumbrest_supported;
+    float& sx = use_left_stick ? state.move_x : state.look_x;
+    float& sy = use_left_stick ? state.move_y : state.look_y;
+    const bool modifier = state.menu || state.thumbrest[use_left_stick ? 1 : 0];
     const float ax = std::fabs(sx), ay = std::fabs(sy);
     const float mag = std::max(ax, ay);
 

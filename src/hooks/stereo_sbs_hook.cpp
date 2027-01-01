@@ -27,16 +27,29 @@ namespace {
 using SetupViewsFn = void (*)(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, uintptr_t view_params_array);
 using WvdPushBackFn = void (*)(uintptr_t vec, uintptr_t src_wvd);
 using CalculateExposureFn = void (*)(uintptr_t self, uintptr_t payload, uintptr_t out_result, uintptr_t extra);
+using GameRendererMergeFn = void (*)(uintptr_t game_renderer,
+                                     uintptr_t render_ctx,
+                                     uintptr_t out_tex,
+                                     uintptr_t opt_tex,
+                                     uintptr_t temp_tex,
+                                     uintptr_t main_tex,
+                                     uintptr_t overlay_tex,
+                                     uintptr_t extra_tex,
+                                     uintptr_t params_ptr);
 
 SetupViewsFn g_orig_setup_views = nullptr;
 void* g_setup_views_target = nullptr;
 CalculateExposureFn g_orig_calc_exp = nullptr;
 void* g_calc_exp_target = nullptr;
+GameRendererMergeFn g_orig_game_renderer_merge = nullptr;
+void* g_game_renderer_merge_target = nullptr;
 std::mutex g_exposure_hook_mutex;  // Serializes one-time lazy MH_Create/Enable; NEVER locked by detours.
 std::atomic<bool> g_calc_exp_enabled{false};
 bool g_installed = false;
 
 std::atomic<int> g_wv_mode{static_cast<int>(WorldViewMode::Off)};
+std::atomic<bool> g_process_exiting{false};
+std::atomic<bool> g_off_state_dirty{false};
 
 std::mutex g_exposure_mutex;
 bool g_exp_has_snapshot = false;
@@ -63,6 +76,10 @@ void reset_stereo_exposure_locks() {
 }
 
 void detour_calculate_exposure(uintptr_t self, uintptr_t payload, uintptr_t out_result, uintptr_t extra) {
+    if (g_process_exiting.load(std::memory_order_acquire)) {
+        g_orig_calc_exp(self, payload, out_result, extra);
+        return;
+    }
     crash::Scope crash_scope(crash::Step::CalcExp);
     g_orig_calc_exp(self, payload, out_result, extra);
 
@@ -132,20 +149,91 @@ std::atomic<bool> g_logged_fg_unbake_once{false};
 
 std::mutex g_native_rt_mutex;
 NativeEyeRenderTargets g_native_rt{};
+std::atomic<uintptr_t> g_native_eye_tex0_va{0};
+std::atomic<uintptr_t> g_native_eye_tex1_va{0};
 
 std::mutex g_orig_rtv_mutex;
 IUnknown* g_orig_world_d3d_rtv = nullptr;
+IUnknown* g_orig_world_d3d_tex = nullptr;
+std::atomic<uintptr_t> g_orig_world_d3d_tex_fast{0};
+std::atomic<bool> g_logged_merge_main_tex_once{false};
 
 void release_orig_world_d3d_rtv_impl() {
+    IUnknown* prev_rtv = nullptr;
+    IUnknown* prev_tex = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_orig_rtv_mutex);
+        prev_rtv = g_orig_world_d3d_rtv;
+        g_orig_world_d3d_rtv = nullptr;
+        prev_tex = g_orig_world_d3d_tex;
+        g_orig_world_d3d_tex = nullptr;
+        g_orig_world_d3d_tex_fast.store(0, std::memory_order_relaxed);
+    }
+    if (prev_rtv != nullptr) {
+        prev_rtv->Release();
+    }
+    if (prev_tex != nullptr) {
+        prev_tex->Release();
+    }
+}
+
+void capture_orig_world_d3d_tex(uintptr_t fb_main_tex, IUnknown* candidate) {
+    if (candidate == nullptr) {
+        return;
+    }
     IUnknown* prev = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_orig_rtv_mutex);
-        prev = g_orig_world_d3d_rtv;
-        g_orig_world_d3d_rtv = nullptr;
+        if (g_orig_world_d3d_tex == candidate) {
+            return;
+        }
+        candidate->AddRef();
+        prev = g_orig_world_d3d_tex;
+        g_orig_world_d3d_tex = candidate;
+        g_orig_world_d3d_tex_fast.store(reinterpret_cast<uintptr_t>(candidate),
+                                        std::memory_order_relaxed);
     }
     if (prev != nullptr) {
         prev->Release();
     }
+    if (!g_logged_merge_main_tex_once.exchange(true, std::memory_order_relaxed)) {
+        log::write("stereo_sbs_hook: captured GameRenderer/MainTexture from GameRenderer::merge (fbTex=0x%llX d3dTex=0x%llX)",
+                   static_cast<unsigned long long>(fb_main_tex),
+                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(candidate)));
+    }
+}
+
+void detour_game_renderer_merge(uintptr_t game_renderer,
+                                uintptr_t render_ctx,
+                                uintptr_t out_tex,
+                                uintptr_t opt_tex,
+                                uintptr_t temp_tex,
+                                uintptr_t main_tex,
+                                uintptr_t overlay_tex,
+                                uintptr_t extra_tex,
+                                uintptr_t params_ptr) {
+    if (g_process_exiting.load(std::memory_order_acquire)) {
+        g_orig_game_renderer_merge(game_renderer, render_ctx, out_tex, opt_tex,
+                                   temp_tex, main_tex, overlay_tex, extra_tex, params_ptr);
+        return;
+    }
+    if (g_using_native_rt.load(std::memory_order_relaxed) &&
+        is_user_ptr(main_tex) && main_tex != out_tex &&
+        main_tex != g_native_eye_tex0_va.load(std::memory_order_relaxed) &&
+        main_tex != g_native_eye_tex1_va.load(std::memory_order_relaxed)) {
+        uintptr_t d3d_tex_va = 0;
+        uintptr_t vtbl_va = 0;
+        if (mem::safe_read(main_tex + engine::offsets::kDx11TextureD3D11ResourceOffset,
+                           &d3d_tex_va, sizeof(d3d_tex_va)) &&
+            is_user_ptr(d3d_tex_va) &&
+            d3d_tex_va != g_orig_world_d3d_tex_fast.load(std::memory_order_relaxed) &&
+            mem::safe_read(d3d_tex_va, &vtbl_va, sizeof(vtbl_va)) &&
+            is_user_ptr(vtbl_va)) {
+            capture_orig_world_d3d_tex(main_tex, reinterpret_cast<IUnknown*>(d3d_tex_va));
+        }
+    }
+    g_orig_game_renderer_merge(game_renderer, render_ctx, out_tex, opt_tex,
+                               temp_tex, main_tex, overlay_tex, extra_tex, params_ptr);
 }
 
 void capture_orig_world_d3d_rtv(uintptr_t wvd0, const NativeEyeRenderTargets& nrt) {
@@ -244,6 +332,8 @@ math::FirstPersonWeaponDelta make_weapon_delta(const xr::WeaponHandPose& wp) {
             wp.head_pos.z - wp.anchor_pos.z,
         };
     }
+    d.grip_offset = wp.grip_offset;
+    d.left_handed = wp.left_handed;
     if (!wp.valid || !wp.is_hand_aim) {
         d.apply_hand_6dof = false;
         return d;
@@ -267,8 +357,6 @@ math::FirstPersonWeaponDelta make_weapon_delta(const xr::WeaponHandPose& wp) {
     d.lock_grip_to_hand = true;
     d.hand_orient = wp.hand_orient;
     d.aim_pitch_rad = wp.aim_pitch_rad;
-    d.grip_offset = wp.grip_offset;
-    d.left_handed = wp.left_handed;
     return d;
 }
 
@@ -310,16 +398,19 @@ void patch_render_view(uintptr_t rv,
         std::memcpy(reinterpret_cast<void*>(rv + engine::offsets::kRvSubpixelOffset), subpixel_zero, sizeof(subpixel_zero));
         std::memcpy(reinterpret_cast<void*>(rv + engine::offsets::kRvFovY), &pp.fov_y_rad, sizeof(pp.fov_y_rad));
         std::memcpy(reinterpret_cast<void*>(rv + engine::offsets::kRvAspect), &pp.aspect, sizeof(pp.aspect));
-        // Gently tighten near clip plane (e.g. 0.06m -> 0.04m) under Reversed-Z float32 depth
-        // to add close-wall clipping clearance without measurable depth precision loss.
+        // Tighten near clip plane to 0.04m for 1P troopers/vehicles (close blaster & wall clearance),
+        // or lift to 0.15m while Hero/3P -> 1P is actively running so the 3P character's own
+        // head/hair/helmet clips cleanly in 6DOF VR while lightsabers/blasters remain fully visible.
         float cur_near = 0.0f;
         uint8_t rev_z = 0u;
         if (mem::safe_read(rv + engine::offsets::kRvNearPlane, &cur_near, sizeof(cur_near)) &&
-            mem::safe_read(rv + engine::offsets::kRvReversedZ, &rev_z, sizeof(rev_z)) &&
-            rev_z != 0u && std::isfinite(cur_near) && cur_near > 0.040f && cur_near <= 0.25f) {
-            const float tight_near = 0.040f;
-            std::memcpy(reinterpret_cast<void*>(rv + engine::offsets::kRvNearPlane),
-                        &tight_near, sizeof(tight_near));
+            mem::safe_read(rv + engine::offsets::kRvReversedZ, &rev_z, sizeof(rev_z))) {
+            const float target_near = compute_vr_near_plane(
+                cur_near, rev_z != 0u, is_hero_1p_active_recently());
+            if (std::fabs(target_near - cur_near) > 1e-4f) {
+                std::memcpy(reinterpret_cast<void*>(rv + engine::offsets::kRvNearPlane),
+                            &target_near, sizeof(target_near));
+            }
         }
     }
 
@@ -383,6 +474,10 @@ bool duplicate_wvd0_to_wvd1(uintptr_t wrm, uintptr_t& out_wvd0, uintptr_t& out_w
 }
 
 void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, uintptr_t view_params_array) {
+    if (g_process_exiting.load(std::memory_order_acquire)) {
+        g_orig_setup_views(wrm, view_count, frame_idx, view_params_array);
+        return;
+    }
     crash::Scope crash_scope(crash::Step::BuildViews);
     g_orig_setup_views(wrm, view_count, frame_idx, view_params_array);
     g_total_calls.fetch_add(1, std::memory_order_relaxed);
@@ -433,15 +528,19 @@ void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, 
     const auto wv_mode = static_cast<WorldViewMode>(g_wv_mode.load(std::memory_order_relaxed));
     if (wv_mode == WorldViewMode::Off || wrm == 0) {
         g_using_native_rt.store(false, std::memory_order_relaxed);
-        clear_fp_weapon_mesh_delta();
-        std::lock_guard<std::mutex> lock(g_state_mutex);
-        g_has_prev_eye[0] = false;
-        g_has_prev_eye[1] = false;
-        g_has_prev_fp[0] = false;
-        g_has_prev_fp[1] = false;
-        g_has_prev_mesh_delta = false;
+        if (g_off_state_dirty.exchange(false, std::memory_order_acq_rel)) {
+            clear_fp_weapon_mesh_delta();
+            clear_hero_3p_weapon_mesh_delta();
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            g_has_prev_eye[0] = false;
+            g_has_prev_eye[1] = false;
+            g_has_prev_fp[0] = false;
+            g_has_prev_fp[1] = false;
+            g_has_prev_mesh_delta = false;
+        }
         return;
     }
+    g_off_state_dirty.store(true, std::memory_order_relaxed);
 
     if (!g_logged_first_vr_wvd.exchange(true, std::memory_order_relaxed) &&
         views_begin >= 0x10000ull && views_end > views_begin) {
@@ -491,7 +590,8 @@ void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, 
     // not inside a death/ragdoll comfort-stabilization window (preserves cockpit alignment
     // in Starfighter flight and prevents dragging a dropped weapon while dying).
     const bool death_stabilized = is_death_camera_stabilized();
-    const bool infantry_aim_live = get_head_aim_state().live && !death_stabilized;
+    const HeadAimState aim_st_sbs = get_head_aim_state();
+    const bool infantry_aim_live = (aim_st_sbs.live || aim_st_sbs.gameplay_active) && !death_stabilized;
 
     if (wv_mode == WorldViewMode::NativeMono) {
         NativeEyeRenderTargets nrt{};
@@ -501,6 +601,7 @@ void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, 
         }
         if (!nrt.active || nrt.rtv[0] == 0 || nrt.width < 256 || nrt.height < 256) {
             g_using_native_rt.store(false, std::memory_order_relaxed);
+            g_sbs_hits.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         const uint16_t mono_w = static_cast<uint16_t>(nrt.width);
@@ -556,6 +657,11 @@ void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, 
                 clear_fp_weapon_mesh_delta();
                 g_has_prev_mesh_delta = false;
             }
+            if (is_hero_1p_active_recently()) {
+                update_hero_3p_weapon_mesh_delta(mono_base_tf, delta, wp_scale);
+            } else {
+                clear_hero_3p_weapon_mesh_delta();
+            }
 
             float fp_tf[16]{};
             math::compute_first_person_weapon_view_transform(mono_base_tf, mono_eye_tf, delta, wp_scale, fp_tf);
@@ -568,6 +674,7 @@ void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, 
             g_weapon_6dof_hits.fetch_add(1, std::memory_order_relaxed);
         } else {
             clear_fp_weapon_mesh_delta();
+            clear_hero_3p_weapon_mesh_delta();
             g_has_prev_fp[0] = false;
             g_has_prev_mesh_delta = false;
         }
@@ -740,10 +847,17 @@ void detour_setup_views(uintptr_t wrm, uint32_t view_count, uint32_t frame_idx, 
         } else {
             clear_fp_weapon_mesh_delta();
             g_has_prev_fp[0] = false;
+            g_has_prev_fp[1] = false;
             g_has_prev_mesh_delta = false;
+        }
+        if (is_hero_1p_active_recently()) {
+            update_hero_3p_weapon_mesh_delta(base_main_tf, sbs_wp_delta, world_scale);
+        } else {
+            clear_hero_3p_weapon_mesh_delta();
         }
     } else {
         clear_fp_weapon_mesh_delta();
+        clear_hero_3p_weapon_mesh_delta();
         g_has_prev_fp[0] = false;
         g_has_prev_fp[1] = false;
         g_has_prev_mesh_delta = false;
@@ -835,10 +949,12 @@ bool install_stereo_sbs_hook(StereoPairProvider provider) {
     }
 
     g_setup_views_target = reinterpret_cast<void*>(target_va);
-    if (MH_CreateHook(g_setup_views_target, reinterpret_cast<void*>(&detour_setup_views),
-                      reinterpret_cast<void**>(&g_orig_setup_views)) != MH_OK ||
-        MH_EnableHook(g_setup_views_target) != MH_OK) {
-        log::write("stereo_sbs_hook: MinHook failed at %p", g_setup_views_target);
+    const MH_STATUS st_c = MH_CreateHook(g_setup_views_target, reinterpret_cast<void*>(&detour_setup_views),
+                                         reinterpret_cast<void**>(&g_orig_setup_views));
+    const MH_STATUS st_e = (st_c == MH_OK) ? MH_EnableHook(g_setup_views_target) : st_c;
+    if (st_c != MH_OK || st_e != MH_OK) {
+        log::write("stereo_sbs_hook: MinHook failed at %p (create=%s enable=%s)",
+                   g_setup_views_target, MH_StatusToString(st_c), MH_StatusToString(st_e));
         return false;
     }
 
@@ -866,6 +982,19 @@ bool install_stereo_sbs_hook(StereoPairProvider provider) {
         log::write("stereo_sbs_hook: installed WorldRenderModule::setupViews hook at %p (CalculateExposure AOB not resolved)",
                    g_setup_views_target);
     }
+
+    if (sym.game_renderer_merge_fn != 0) {
+        void* merge_tgt = reinterpret_cast<void*>(sym.game_renderer_merge_fn);
+        if (MH_CreateHook(merge_tgt, reinterpret_cast<void*>(&detour_game_renderer_merge),
+                          reinterpret_cast<void**>(&g_orig_game_renderer_merge)) == MH_OK &&
+            MH_EnableHook(merge_tgt) == MH_OK) {
+            g_game_renderer_merge_target = merge_tgt;
+            log::write("stereo_sbs_hook: installed GameRenderer::merge hook at %p (HDR MainTexture HUD clear capture)",
+                       g_game_renderer_merge_target);
+        } else {
+            log::write("stereo_sbs_hook: GameRenderer::merge hook failed at %p", merge_tgt);
+        }
+    }
     return true;
 }
 
@@ -874,6 +1003,11 @@ void remove_stereo_sbs_hook() {
         return;
     }
     g_wv_mode.store(static_cast<int>(WorldViewMode::Off), std::memory_order_release);
+    if (g_game_renderer_merge_target) {
+        MH_DisableHook(g_game_renderer_merge_target);
+        MH_RemoveHook(g_game_renderer_merge_target);
+        g_game_renderer_merge_target = nullptr;
+    }
     {
         std::lock_guard<std::mutex> lock(g_exposure_hook_mutex);
         if (g_calc_exp_target) {
@@ -1010,6 +1144,7 @@ void set_weapon_6dof_enabled(bool enabled) {
     if (prev != enabled) {
         if (!enabled) {
             clear_fp_weapon_mesh_delta();
+            clear_hero_3p_weapon_mesh_delta();
         }
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_has_prev_fp[0] = false;
@@ -1047,6 +1182,7 @@ void set_world_view_mode(WorldViewMode mode) {
     if (next_v != prev_v) {
         if (mode == WorldViewMode::Off) {
             clear_fp_weapon_mesh_delta();
+            clear_hero_3p_weapon_mesh_delta();
         }
         reset_stereo_exposure_locks();
         std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -1059,6 +1195,7 @@ void set_world_view_mode(WorldViewMode mode) {
 }
 
 void disable_sbs_for_process_exit_lockfree() {
+    g_process_exiting.store(true, std::memory_order_release);
     g_wv_mode.store(static_cast<int>(WorldViewMode::Off), std::memory_order_release);
     g_using_native_rt.store(false, std::memory_order_release);
 }
@@ -1081,6 +1218,8 @@ void notify_sbs_respawn() {
 void set_native_eye_render_targets(const NativeEyeRenderTargets& rt) {
     std::lock_guard<std::mutex> lock(g_native_rt_mutex);
     g_native_rt = rt;
+    g_native_eye_tex0_va.store(rt.active ? rt.color_tex[0] : 0, std::memory_order_relaxed);
+    g_native_eye_tex1_va.store(rt.active ? rt.color_tex[1] : 0, std::memory_order_relaxed);
     if (!rt.active) {
         g_using_native_rt.store(false, std::memory_order_relaxed);
         release_orig_world_d3d_rtv_impl();
@@ -1093,6 +1232,14 @@ void* acquire_orig_world_d3d_rtv() {
         g_orig_world_d3d_rtv->AddRef();
     }
     return static_cast<void*>(g_orig_world_d3d_rtv);
+}
+
+void* acquire_orig_world_d3d_tex() {
+    std::lock_guard<std::mutex> lock(g_orig_rtv_mutex);
+    if (g_orig_world_d3d_tex != nullptr) {
+        g_orig_world_d3d_tex->AddRef();
+    }
+    return static_cast<void*>(g_orig_world_d3d_tex);
 }
 
 void clear_orig_world_d3d_rtv() {
@@ -1161,9 +1308,9 @@ std::string format_sbs_status() {
     std::lock_guard<std::mutex> lock(g_state_mutex);
     const CameraMatchStats ms = get_camera_match_stats();
     const StereoExposureStats es = get_stereo_exposure_stats();
-    char buf[560]{};
+    char buf[640]{};
     std::snprintf(buf, sizeof(buf),
-                  "wv_mode=%d native_rt=%d fg=%d fp6dof=%d(%llu) fp_mesh=%llu(non_wpn_skip=%llu) fp_fov_fix=%llu fp_proj=%llu(inv=%llu) death_stab=%llu dx11_pin=%llu dx11_guard=%llu calls=%llu hits=%llu root1=%d exp_sync=%llu(reord=%llu) cam_match=%llu(aged=%llu) miss=%llu eye_vp=%ux%u internal=%ux%u",
+                  "wv_mode=%d native_rt=%d fg=%d fp6dof=%d(%llu) fp_mesh=%llu(non_wpn_skip=%llu) h3p_wpn=%llu(sock=%llu bone=%llu unexcl=%llu arm=%llu) fp_fov_fix=%llu fp_proj=%llu(inv=%llu) death_stab=%llu dx11_pin=%llu dx11_guard=%llu calls=%llu hits=%llu root1=%d exp_sync=%llu(reord=%llu) cam_match=%llu(aged=%llu) miss=%llu eye_vp=%ux%u internal=%ux%u",
                   g_wv_mode.load(std::memory_order_relaxed),
                   g_using_native_rt.load(std::memory_order_relaxed) ? 1 : 0,
                   g_last_fg_enable.load(std::memory_order_relaxed) ? 1 : 0,
@@ -1171,6 +1318,11 @@ std::string format_sbs_status() {
                   static_cast<unsigned long long>(g_weapon_6dof_hits.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(get_fp_mesh_transform_count()),
                   static_cast<unsigned long long>(get_fp_non_weapon_skipped_count()),
+                  static_cast<unsigned long long>(get_hero_3p_weapon_mesh_count()),
+                  static_cast<unsigned long long>(get_hero_3p_socket_transform_count()),
+                  static_cast<unsigned long long>(get_hero_3p_bone_attach_count()),
+                  static_cast<unsigned long long>(get_hero_3p_weapon_unexclude_count()),
+                  static_cast<unsigned long long>(get_hero_3p_arm_reveal_count()),
                   static_cast<unsigned long long>(g_fp_fov_fixes.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(get_fp_proj_fix_count()),
                   static_cast<unsigned long long>(get_fp_cache_invalidations()),

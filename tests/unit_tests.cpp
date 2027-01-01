@@ -2832,9 +2832,9 @@ void test_stereosbs_five_upgrades() {
         const VrQualityConfig q{};
         check(near_f(q.taa_sharpness, 1.0f) &&
                   near_f(q.taa_motion_sharpening, 0.75f) &&
-                  near_f(q.taa_responsiveness, 0.50f) &&
-                  near_f(q.taa_antiflicker, 0.50f),
-              "TAA VR defaults: postSharpening=1.0, motionSharp=0.75, responsiveness=0.50, antiflicker=0.50");
+                  near_f(q.taa_responsiveness, 0.55f) &&
+                  near_f(q.taa_antiflicker, 0.35f),
+              "TAA VR defaults: postSharpening=1.0, motionSharp=0.75, responsiveness=0.55, antiflicker=0.35");
 
         // Triggered rebuild with want_taa=true: Idle -> ForceNoneOneFrame -> RestoreTaa -> Idle
         const auto s0 = step_taa_rebuild_state(TaaRebuildPhase::Idle, true, false);
@@ -3983,6 +3983,2091 @@ void test_pre_release_audit_fixes() {
     }
 }
 
+void test_v101_volumetric_cutscene_and_hero_1p() {
+    // 1. Auto 2D cutscene detection (Bink campaign videos without 3D setupViews calls)
+    {
+        using namespace swbf2vr::xr;
+        check(!should_use_auto_2d_cutscene(RenderMode::Theater, 20u, false, false),
+              "v1.0.1 cutscene: Theater mode never re-triggers auto_2d_cutscene");
+        check(!should_use_auto_2d_cutscene(RenderMode::StereoSBS, 5u, false, false),
+              "v1.0.1 cutscene: requires >= 6 stale 3D frames before engaging");
+        check(should_use_auto_2d_cutscene(RenderMode::StereoSBS, 6u, false, false),
+              "v1.0.1 cutscene: engages cleanly in StereoSBS when 3D world pauses");
+        check(should_use_auto_2d_cutscene(RenderMode::Mono6DOF, 12u, false, false),
+              "v1.0.1 cutscene: engages cleanly in Mono6DOF when 3D world pauses");
+        check(!should_use_auto_2d_cutscene(RenderMode::StereoSBS, 20u, true, false),
+              "v1.0.1 cutscene: never triggers during live infantry aiming");
+        check(!should_use_auto_2d_cutscene(RenderMode::StereoSBS, 20u, false, true),
+              "v1.0.1 cutscene: never triggers in Main Menu diorama");
+
+        // Fullscreen opaque 2D cutscene/splash frame during !aim_live && in_game_menu uses 1.0 opaque backing
+        BackbufferProbeResult full2d{};
+        full2d.lit_count = 16u;
+        full2d.corner_lit_count = 4u;
+        full2d.is_opaque_scene = true;
+        const VrHudOverlayDecision opaque_dec =
+            decide_vr_hud_overlay(true, false, true, full2d, 0u, false, true);
+        check(opaque_dec.allow && near_f(opaque_dec.menu_dim, 1.0f),
+              "v1.0.1 cutscene: fullscreen opaque 2D frame uses solid 1.0 backing (no transparency)");
+
+        // Sparse pause/defeat menu still uses 0.62 dim
+        BackbufferProbeResult sparse_menu{};
+        sparse_menu.lit_count = 6u;
+        sparse_menu.corner_lit_count = 1u;
+        const VrHudOverlayDecision sparse_dec =
+            decide_vr_hud_overlay(true, false, true, sparse_menu, 0u, false, true);
+        check(sparse_dec.allow && near_f(sparse_dec.menu_dim, 0.62f),
+              "v1.0.1 cutscene: sparse 2D pause menu keeps 0.62 dim");
+    }
+
+    // 2. Hero / Reinforcement 3P -> 1P eye camera math (Frostbite row-major basis: fwd = -row2, up = row1)
+    {
+        // Identity Frostbite transform: right=(1,0,0), up=(0,1,0), back=(0,0,1) -> forward=(0,0,-1)
+        const float id_tf[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            10.0f, 2.0f, 22.0f, 1.0f,
+        };
+        const float target[3] = {10.0f, 2.0f, 20.0f};
+        float out_pos[3]{};
+        check(swbf2vr::math::compute_third_person_to_first_person_pos(id_tf, target, 0.22f, 0.08f, out_pos) &&
+                  near_f(out_pos[0], 10.0f) &&
+                  near_f(out_pos[1], 2.08f) &&
+                  near_f(out_pos[2], 19.78f),
+              "v1.0.1 hero1p: identity basis offsets +0.22m along -Z and +0.08m along +Y");
+
+        // 90 deg yaw left: back = (-1, 0, 0) -> forward = (+1, 0, 0)
+        const float rot_tf[16] = {
+            0.0f, 0.0f, -1.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            -1.0f, 0.0f, 0.0f, 0.0f,
+            5.0f, 1.0f, 3.0f, 1.0f,
+        };
+        check(swbf2vr::math::compute_third_person_to_first_person_pos(rot_tf, target, 0.30f, -0.05f, out_pos) &&
+                  near_f(out_pos[0], 10.30f) &&
+                  near_f(out_pos[1], 1.95f) &&
+                  near_f(out_pos[2], 20.0f),
+              "v1.0.1 hero1p: rotated basis projects forward along -row2");
+
+        // Clamps extreme offsets safely
+        check(swbf2vr::math::compute_third_person_to_first_person_pos(id_tf, target, 9.0f, -9.0f, out_pos) &&
+                  near_f(out_pos[1], 1.70f) &&
+                  near_f(out_pos[2], 19.40f),
+              "v1.0.1 hero1p: clamps extreme fwd/up offsets to safe bounds");
+
+        // 2b. Over-the-shoulder horizontal pivot removal (aimSim+0x460 - aimSim+0x230)
+        // Right shoulder (+0.40m X) -> dead-center X while preserving exact eye height Y
+        const float shoulder_r[3] = {51.88f, 28.20f, 672.46f};
+        float centered[3]{};
+        swbf2vr::math::remove_third_person_shoulder_offset(shoulder_r, 0.40f, 0.0f, 0.0f, 0.0f, centered);
+        check(near_f(centered[0], 51.48f) && near_f(centered[1], 28.20f) && near_f(centered[2], 672.46f),
+              "v1.0.1 hero1p: removes right-shoulder offset while preserving exact eye height Y");
+
+        // Left shoulder swap (-0.40m X) -> same dead-center X with zero lateral jump
+        const float shoulder_l[3] = {51.08f, 28.20f, 672.46f};
+        swbf2vr::math::remove_third_person_shoulder_offset(shoulder_l, -0.40f, 0.0f, 0.0f, 0.0f, centered);
+        check(near_f(centered[0], 51.48f) && near_f(centered[1], 28.20f) && near_f(centered[2], 672.46f),
+              "v1.0.1 hero1p: removes left-shoulder offset cleanly on shoulder swap");
+
+        // Render-frame yaw advance (+0.20 rad) rotates horizontal shift per Frostbite 0x1416DF51C basis
+        const float dyaw = 0.20f;
+        const float exp_dx = 0.40f * std::cos(dyaw);
+        const float exp_dz = 0.40f * std::sin(dyaw);
+        const float shifted_rot[3] = {50.0f + exp_dx, 28.20f, 670.0f + exp_dz};
+        swbf2vr::math::remove_third_person_shoulder_offset(shifted_rot, 0.40f, 0.0f, 1.0f, 1.0f + dyaw, centered);
+        check(near_f(centered[0], 50.0f, 1e-4f) && near_f(centered[1], 28.20f) && near_f(centered[2], 670.0f, 1e-4f),
+              "v1.0.1 hero1p: rotates shoulder shift cleanly across render-frame yaw delta");
+
+        // Oversized (>1.5m) or NaN shift safely falls back to untouched target_pos
+        swbf2vr::math::remove_third_person_shoulder_offset(shoulder_r, 3.0f, 0.0f, 0.0f, 0.0f, centered);
+        check(near_f(centered[0], shoulder_r[0]) && near_f(centered[2], shoulder_r[2]),
+              "v1.0.1 hero1p: rejects oversized >1.5m shoulder shift safely");
+    }
+
+    // 3. Config defaults, clamping, INI roundtrip, and VR menu signature for Hero 1P settings
+    {
+        swbf2vr::config::Config cfg{};
+        check(cfg.vr_force_1p_heroes && near_f(cfg.hero_1p_fwd_m, 0.13f) && near_f(cfg.hero_1p_up_m, 0.02f),
+              "v1.0.1 config: default vr_force_1p_heroes=1, fwd=0.13, up=0.02");
+        swbf2vr::config::parse_ini("vr_force_1p_heroes = 0\nhero_1p_fwd_m = 5.0\nhero_1p_up_m = -5.0\n", cfg);
+        check(!cfg.vr_force_1p_heroes && near_f(cfg.hero_1p_fwd_m, 0.60f) && near_f(cfg.hero_1p_up_m, -0.30f),
+              "v1.0.1 config: parses & clamps hero_1p offsets");
+
+        swbf2vr::config::Config rt{};
+        swbf2vr::config::parse_ini(swbf2vr::config::format_default_ini(cfg), rt);
+        check(!rt.vr_force_1p_heroes && near_f(rt.hero_1p_fwd_m, 0.60f) && near_f(rt.hero_1p_up_m, -0.30f),
+              "v1.0.1 config: INI roundtrip preserves hero_1p settings");
+
+        swbf2vr::xr::VrMenu menu;
+        menu.set_open(true, 1000ull);
+        swbf2vr::xr::VrMenuDisplayState ds{};
+        ds.cfg = rt;
+        check(menu.render_if_needed(ds, 1000ull), "v1.0.1 menu: initial render succeeds");
+        ds.cfg.vr_force_1p_heroes = true;
+        check(menu.render_if_needed(ds, 1010ull), "v1.0.1 menu: toggling vr_force_1p_heroes triggers re-render");
+        ds.cfg.hero_1p_fwd_m = 0.26f;
+        check(menu.render_if_needed(ds, 1020ull), "v1.0.1 menu: changing hero_1p_fwd_m triggers re-render");
+    }
+
+    // 3b. Dynamic VR NearPlane policy (0.04m for 1P troopers vs 0.12m capsule-safe head-clip when Hero/3P -> 1P is active)
+    {
+        using swbf2vr::hooks::compute_vr_near_plane;
+        using swbf2vr::hooks::should_activate_hero_1p_camera;
+        check(near_f(compute_vr_near_plane(0.06f, true, false), 0.040f),
+              "v1.0.1 near_plane: 1P troopers tighten 0.06m -> 0.04m for close 6DOF weapons");
+        check(near_f(compute_vr_near_plane(0.06f, true, true), 0.120f),
+              "v1.0.1 near_plane: Hero/3P 1P lifts 0.06m -> 0.12m to clip 3P head without wall clipping");
+        check(near_f(compute_vr_near_plane(0.20f, true, true), 0.200f),
+              "v1.0.1 near_plane: Hero/3P 1P preserves already larger 0.20m near plane");
+        check(near_f(compute_vr_near_plane(0.06f, false, true), 0.060f),
+              "v1.0.1 near_plane: non-Reversed-Z views left untouched");
+        check(near_f(compute_vr_near_plane(0.50f, true, true), 0.500f),
+              "v1.0.1 near_plane: distant >0.25m sky/overview near planes left untouched");
+
+        // 3c. Hero/3P -> 1P gameplay gate (disengages cleanly on Victory/Defeat/Pre-Spawn/Diorama!)
+        const float valid_pos[3] = {122.0f, 28.2f, 754.1f};
+        const float zero_pos[3] = {0.0f, 0.0f, 0.0f};
+        const float diorama_pos[3] = {0.0f, -2998.0f, 2.2f};
+        check(should_activate_hero_1p_camera(true, true, false, true, valid_pos, 2.25f, true),
+              "v1.0.1 hero1p gate: activates during live Hero gameplay");
+        check(!should_activate_hero_1p_camera(true, true, false, false, valid_pos, 2.25f, true),
+              "v1.0.1 hero1p gate: disengages on Victory/Defeat/Pause when gameplay_active=false");
+        check(!should_activate_hero_1p_camera(true, true, false, true, zero_pos, 4.27f, true),
+              "v1.0.1 hero1p gate: rejects uninitialized (0,0,0) pre-spawn pivot");
+        check(!should_activate_hero_1p_camera(true, true, false, true, diorama_pos, 2.25f, true),
+              "v1.0.1 hero1p gate: rejects Main Menu diorama (y < -400)");
+        check(!should_activate_hero_1p_camera(true, true, true, true, valid_pos, 2.25f, true),
+              "v1.0.1 hero1p gate: disengages while death comfort stabilization is active");
+    }
+
+    // 4. Frostbite VrQualityConfig smooth VR TAA + separated HBAO vs volumetric temporal flags
+    {
+        swbf2vr::engine::VrQualityConfig q{};
+        check(near_f(q.taa_responsiveness, 0.55f) && near_f(q.taa_antiflicker, 0.35f) &&
+                  q.allow_temporal_ao && q.allow_temporal_volumetrics,
+              "v1.0.1 frostbite: smooth VR TAA (resp=0.55, antiflicker=0.35) + independent HBAO/volumetric temporal flags");
+    }
+
+    // 5. Theater-mode / aim_mode=off gameplay releases MenuNavigationDetector immediately
+    {
+        using namespace swbf2vr::xr;
+        MenuNavigationDetector nav;
+        MenuStickDpadProcessor mpad;
+        nav.notify_level_entered(1000ull);
+        // On spawn in Theater mode (cursor hidden, diorama exited OR raw AimAssist gameplay_active=true):
+        // Left stick must NOT be hijacked into D-Pad (prevents Emote Wheel popup & movement lock).
+        check(!nav.update(true, false, false, true, {10.0f, 5.0f, 20.0f}, 1050ull, false),
+              "v1.0.1 theater menu guard: gameplay_active immediately releases level_enter menu latch");
+        ControllerState st{};
+        st.active = true;
+        st.move_x = -0.8f;
+        st.move_y = 0.7f;
+        check(mpad.process(st, false, false) == 0u && near_f(st.move_x, -0.8f) && near_f(st.move_y, 0.7f) && st.dpad == 0u,
+              "v1.0.1 theater menu guard: Left Stick movement passes through untouched after release");
+
+        // Diorama -> gameplay transition without AimAssist (e.g. Theater vehicle/starfighter/saber spawn)
+        nav.reset();
+        nav.notify_level_entered(2000ull);
+        check(nav.update(false, false, true, true, {0.0f, -900.0f, 0.0f}, 2050ull, false),
+              "v1.0.1 theater menu guard: stays engaged in class-select diorama");
+        check(!nav.update(false, false, false, true, {15.0f, 12.0f, -30.0f}, 2100ull, false),
+              "v1.0.1 theater menu guard: leaving diorama immediately releases menu mode even without AimAssist");
+    }
+
+    // 6. Frostbite chunked ModelHandle pool bit-scan slot math (0x140D405F0)
+    {
+        using swbf2vr::math::compute_frostbite_handle_pool_slot;
+        uint32_t b = 99u, idx = 99u;
+        check(!compute_frostbite_handle_pool_slot(0u, b, idx) &&
+                  !compute_frostbite_handle_pool_slot(1u, b, idx) &&
+                  !compute_frostbite_handle_pool_slot(0x01000000u, b, idx),
+              "v1.0.1 handle pool: rejects invalid handles (<2 or >=16M)");
+        check(compute_frostbite_handle_pool_slot(2u, b, idx) && b == 0u && idx == 0u,
+              "v1.0.1 handle pool: handle=2 -> bucket=0 local=0");
+        check(compute_frostbite_handle_pool_slot(17u, b, idx) && b == 0u && idx == 15u,
+              "v1.0.1 handle pool: handle=17 -> bucket=0 local=15");
+        check(compute_frostbite_handle_pool_slot(18u, b, idx) && b == 1u && idx == 0u,
+              "v1.0.1 handle pool: handle=18 -> bucket=1 local=0");
+        check(compute_frostbite_handle_pool_slot(49u, b, idx) && b == 1u && idx == 31u,
+              "v1.0.1 handle pool: handle=49 -> bucket=1 local=31");
+        check(compute_frostbite_handle_pool_slot(50u, b, idx) && b == 2u && idx == 0u,
+              "v1.0.1 handle pool: handle=50 -> bucket=2 local=0");
+        check(compute_frostbite_handle_pool_slot(113u, b, idx) && b == 2u && idx == 63u,
+              "v1.0.1 handle pool: handle=113 -> bucket=2 local=63");
+        check(compute_frostbite_handle_pool_slot(114u, b, idx) && b == 3u && idx == 0u,
+              "v1.0.1 handle pool: handle=114 -> bucket=3 local=0");
+    }
+
+    // 7. 3P Hero / Reinforcement 6DOF weapon mesh & socket delta (blasters + lightsabers)
+    {
+        using namespace swbf2vr::math;
+        constexpr float kDeg = 3.1415926535f / 180.0f;
+        const float world0[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            122.5f, 28.49f, 755.75f, 1.0f,
+        };
+
+        // 7a. 6DOF Hand-Aim lifts hip-level 3P blaster directly to live VR hand across +-90 deg turns
+        for (float yaw_deg : {-90.0f, 0.0f, 90.0f}) {
+            const float yaw = yaw_deg * kDeg;
+            float base_tf[16]{};
+            compose_vr_camera_transform(world0, {0, 0, 0}, quat_from_yaw_rad(yaw), 1.0f, base_tf);
+            const Vec3 head_rel = rotate_vec3(quat_from_yaw_rad(yaw), {0.06f, -0.04f, -0.05f});
+            const Vec3 hand_rel = rotate_vec3(quat_from_yaw_rad(yaw), {0.18f, -0.22f, -0.38f});
+            FirstPersonWeaponDelta d{};
+            d.head_offset_world = head_rel;
+            d.hand_offset_from_head = hand_rel;
+            d.aim_yaw_rad = yaw;
+            d.aim_pitch_rad = 0.0f;
+            d.base_y_offset = -0.12f;
+            d.cancel_head_translation = true;
+            d.apply_hand_6dof = true;
+            d.lock_grip_to_hand = true;
+            d.hand_orient = mul(quat_from_yaw_rad(yaw), quat_from_roll_rad(20.0f * kDeg));
+
+            // Leia's 3P Defender pistol originally down at her right hip (~45cm below eyes, ~20cm fwd)
+            const Vec3 hip_off = rotate_vec3(quat_from_yaw_rad(yaw), {0.22f, -0.45f, -0.20f});
+            const float orig_hip[3] = {
+                base_tf[12] + hip_off.x,
+                base_tf[13] + hip_off.y,
+                base_tf[14] + hip_off.z,
+            };
+            float wd[16]{};
+            float target_pos[3]{};
+            check(compute_third_person_weapon_mesh_delta(base_tf, d, orig_hip, 1.0f, wd, target_pos),
+                  "v1.0.1 3P weapon 6DOF: computes valid rigid delta");
+
+            float new_grip[3]{};
+            transform_frostbite_point3(orig_hip, wd, new_grip);
+            check(near_f(new_grip[0], target_pos[0], 1e-4f) &&
+                      near_f(new_grip[1], target_pos[1], 1e-4f) &&
+                      near_f(new_grip[2], target_pos[2], 1e-4f),
+                  "v1.0.1 3P weapon 6DOF: hip-level weapon grip lands exactly at VR hand target_pos");
+
+            // Attached lightsaber blade / scope 0.80m above grip preserves exact rigid distance after roll
+            const float blade_tip_orig[3] = {orig_hip[0], orig_hip[1] + 0.80f, orig_hip[2]};
+            float blade_tip_new[3]{};
+            transform_frostbite_point3(blade_tip_orig, wd, blade_tip_new);
+            const float blade_len = std::sqrt(
+                (blade_tip_new[0] - new_grip[0]) * (blade_tip_new[0] - new_grip[0]) +
+                (blade_tip_new[1] - new_grip[1]) * (blade_tip_new[1] - new_grip[1]) +
+                (blade_tip_new[2] - new_grip[2]) * (blade_tip_new[2] - new_grip[2]));
+            check(near_f(blade_len, 0.80f, 1e-4f),
+                  "v1.0.1 3P weapon 6DOF: attached saber blade / scope preserves exact rigid offset");
+        }
+
+        // 7b. Head-Aim fallback raises 3P Hero weapon cleanly into lower-right / lower-left 1P view
+        {
+            FirstPersonWeaponDelta d_head{};
+            d_head.cancel_head_translation = true;
+            d_head.apply_hand_6dof = false;
+            d_head.base_y_offset = -0.12f;
+            d_head.left_handed = false;
+            const float orig_hip[3] = {world0[12] + 0.25f, world0[13] - 0.50f, world0[14] - 0.15f};
+            float wd[16]{};
+            float target_r[3]{};
+            check(compute_third_person_weapon_mesh_delta(world0, d_head, orig_hip, 1.0f, wd, target_r),
+                  "v1.0.1 3P weapon head-aim: computes valid delta");
+            check(near_f(target_r[0] - world0[12], 0.18f, 1e-4f) &&
+                      near_f(target_r[1] - world0[13], -0.26f, 1e-4f) &&
+                      near_f(target_r[2] - world0[14], -0.38f, 1e-4f),
+                  "v1.0.1 3P weapon head-aim: raises right-handed Hero weapon into visible 1P lower-right view");
+
+            d_head.left_handed = true;
+            float target_l[3]{};
+            check(compute_third_person_weapon_mesh_delta(world0, d_head, orig_hip, 1.0f, wd, target_l) &&
+                      near_f(target_l[0] - world0[12], -0.18f, 1e-4f),
+                  "v1.0.1 3P weapon head-aim: left-handed mirrors cleanly to lower-left 1P view");
+        }
+
+        // 7c. Eye-clearance guard keeps 3P Hero weapon outside the 0.12m Hero near plane
+        {
+            FirstPersonWeaponDelta d_eye{};
+            d_eye.apply_hand_6dof = true;
+            d_eye.hand_offset_from_head = {0.01f, -0.02f, -0.03f};  // Inside eyeball
+            d_eye.hand_orient = {0.0f, 0.0f, 0.0f, 1.0f};
+            const float orig_hip[3] = {world0[12], world0[13] - 0.45f, world0[14] - 0.20f};
+            float wd[16]{};
+            float target_pos[3]{};
+            check(compute_third_person_weapon_mesh_delta(world0, d_eye, orig_hip, 1.0f, wd, target_pos),
+                  "v1.0.1 3P weapon eye-clear: succeeds");
+            const float r_xz = std::hypot(target_pos[0] - world0[12], target_pos[2] - world0[14]);
+            check(r_xz >= 0.159f, "v1.0.1 3P weapon eye-clear: pushes grip outside 0.12m Hero near plane");
+        }
+
+        // 7d. Frostbite MeshModelManager slot_type (0=Model, 1=CompositeModel, 2=non-Model)
+        //     and SocketAttachment visSlot (0/1=3P, 2=1P-only) filters
+        {
+            check(swbf2vr::hooks::is_frostbite_model_slot_type(0u),
+                  "v1.0.1 3P weapon slotType: accepts standard Model (slot_type=0)");
+            check(swbf2vr::hooks::is_frostbite_model_slot_type(1u),
+                  "v1.0.1 3P weapon slotType: accepts CompositeModel (slot_type=1)");
+            check(!swbf2vr::hooks::is_frostbite_model_slot_type(2u) &&
+                      !swbf2vr::hooks::is_frostbite_model_slot_type(0xFFFFFFFFu),
+                  "v1.0.1 3P weapon slotType: rejects non-Model entity (slot_type>=2)");
+
+            check(swbf2vr::hooks::is_frostbite_socket_3p_vis_slot(0) &&
+                      swbf2vr::hooks::is_frostbite_socket_3p_vis_slot(1),
+                  "v1.0.1 3P weapon socket visSlot: accepts active/secondary 3P slots (0 & 1)");
+            check(!swbf2vr::hooks::is_frostbite_socket_3p_vis_slot(2) &&
+                      !swbf2vr::hooks::is_frostbite_socket_3p_vis_slot(-1),
+                  "v1.0.1 3P weapon socket visSlot: rejects 1P-only (2) and invalid slots");
+
+            // 7e. Per-MeshModel filtering on shared character+weapon ModelRenderCache
+            const uintptr_t fake_model = 0x10000000ull;
+            const uintptr_t fake_mrc = fake_model + swbf2vr::engine::offsets::kModelToMrcOffset;
+            const uintptr_t body_root_mm = fake_model + 0x60ull;  // mrc - 0x280
+            const uintptr_t blaster_child_mm = 0x10005000ull;
+            const uintptr_t cape_child_mm = 0x10006000ull;
+            const uintptr_t filters[1] = {blaster_child_mm};
+            check(swbf2vr::hooks::should_transform_hero_3p_mesh_entry(
+                      fake_mrc, blaster_child_mm, 3u, 0u, 0u, false, filters, 1u),
+                  "v1.0.1 3P weapon filter: transforms exact weapon MeshModel inside shared character MRC");
+            check(!swbf2vr::hooks::should_transform_hero_3p_mesh_entry(
+                      fake_mrc, body_root_mm, 3u, 1u, 128u, false, filters, 1u) &&
+                      !swbf2vr::hooks::should_transform_hero_3p_mesh_entry(
+                          fake_mrc, cape_child_mm, 3u, 1u, 16u, false, filters, 1u),
+                  "v1.0.1 3P weapon filter: leaves character body & cape untouched inside shared MRC");
+            check(!swbf2vr::hooks::should_transform_hero_3p_mesh_entry(
+                      fake_mrc, body_root_mm, 3u, 1u, 128u, true, nullptr, 0u),
+                  "v1.0.1 3P weapon filter: body-skeleton guard blocks humanoid root (>64 bones) even in wildcard mode");
+            check(swbf2vr::hooks::should_transform_hero_3p_mesh_entry(
+                      fake_mrc, body_root_mm, 1u, 0u, 0u, true, nullptr, 0u),
+                  "v1.0.1 3P weapon filter: standalone 1-entry rigid weapon Model allowed in wildcard mode");
+
+            // 7f. MeshInstance live local AABB -> exact world pivot (fixes skinned weapon CurTransform-at-feet bug)
+            const float leia_feet_tf[16] = {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                122.04f, 26.63f, 754.13f, 1.0f,
+            };
+            const float pistol_min[3] = {0.10f, 1.05f, 0.10f};
+            const float pistol_max[3] = {0.30f, 1.25f, 0.40f};
+            float wpn_world[3]{};
+            float wpn_sz[3]{};
+            check(compute_mesh_instance_aabb_world_center(pistol_min, pistol_max, leia_feet_tf, wpn_world, wpn_sz),
+                  "v1.0.1 3P weapon AABB: computes exact hand-height world center from local AABB + CurTransform");
+            check(near_f(wpn_world[0], 122.24f, 1e-3f) &&
+                      near_f(wpn_world[1], 27.78f, 1e-3f) &&
+                      near_f(wpn_world[2], 754.38f, 1e-3f) &&
+                      near_f(wpn_sz[1], 0.20f, 1e-3f),
+                  "v1.0.1 3P weapon AABB: pistol pivot sits at right hand (y=27.78m), NOT at character feet (y=26.63m)");
+
+            const float uninit_min[3] = {1e30f, 1e30f, 1e30f};
+            const float uninit_max[3] = {-1e30f, -1e30f, -1e30f};
+            const float zero_aabb[3] = {0.0f, 0.0f, 0.0f};
+            check(!compute_mesh_instance_aabb_world_center(uninit_min, uninit_max, leia_feet_tf, wpn_world) &&
+                      !compute_mesh_instance_aabb_world_center(zero_aabb, zero_aabb, leia_feet_tf, wpn_world),
+                  "v1.0.1 3P weapon AABB: rejects uninitialized inverted and zero-volume AABBs");
+
+            // 7g. Exact MeshSetLod bone-part AABB transform by Frostbite 3x4 skinning matrix
+            //     (90 deg yaw around +Y + translation to Leia's right hand at (121.80, 27.75, 754.00))
+            const float bone_yaw90_3x4[12] = {
+                0.0f, 0.0f, 1.0f, 121.80f,
+                0.0f, 1.0f, 0.0f, 27.75f,
+                -1.0f, 0.0f, 0.0f, 754.00f,
+            };
+            const float bmin[3] = {-0.05f, -0.10f, 0.00f};
+            const float bmax[3] = {0.05f, 0.10f, 0.30f};
+            float wmin[3]{}, wmax[3]{};
+            check(transform_aabb_by_frostbite_bone_3x4(bmin, bmax, bone_yaw90_3x4, nullptr, wmin, wmax),
+                  "v1.0.1 3P bone-part AABB: transforms bind-pose AABB by 3x4 skinning matrix");
+            check(near_f(wmin[0], 121.80f, 1e-4f) && near_f(wmax[0], 122.10f, 1e-4f) &&
+                      near_f(wmin[1], 27.65f, 1e-4f) && near_f(wmax[1], 27.85f, 1e-4f) &&
+                      near_f(wmin[2], 753.95f, 1e-4f) && near_f(wmax[2], 754.05f, 1e-4f),
+                  "v1.0.1 3P bone-part AABB: rotated weapon box lands accurately at world right hand");
+            const float zero_bone[12]{};
+            check(!transform_aabb_by_frostbite_bone_3x4(bmin, bmax, zero_bone, nullptr, wmin, wmax),
+                  "v1.0.1 3P bone-part AABB: rejects collapsed zero skinning matrix");
+
+            // 7h. Resting lap/hip hand clamp keeps short 3P blasters inside -50 deg lower FOV
+            FirstPersonWeaponDelta d_lap{};
+            d_lap.apply_hand_6dof = true;
+            d_lap.hand_offset_from_head = {0.18f, -0.58f, -0.15f};
+            d_lap.hand_orient = {0.0f, 0.0f, 0.0f, 1.0f};
+            float wd_lap[16]{};
+            float tgt_lap[3]{};
+            const float orig_pistol[3] = {world0[12] + 0.20f, world0[13] - 0.45f, world0[14] - 0.20f};
+            check(compute_third_person_weapon_mesh_delta(world0, d_lap, orig_pistol, 1.0f, wd_lap, tgt_lap),
+                  "v1.0.1 3P weapon lap clamp: succeeds");
+            check((tgt_lap[1] - world0[13]) >= -0.381f && (tgt_lap[2] - world0[14]) <= -0.259f,
+                  "v1.0.1 3P weapon lap clamp: keeps low resting hand inside visible -50 deg FOV envelope");
+
+            // 7i. Selective camera-proximity view un-exclude: un-excludes ONLY weapon MeshModel
+            //     (and direct weapon child attachments) while keeping the Hero's body camera-culled
+            const uintptr_t scope_mrc = fake_mrc;
+            const uintptr_t other_mrc = fake_mrc + 0x4000ull;
+            const uintptr_t weapon_scope_child_mm = 0x10007000ull;
+            check(swbf2vr::hooks::should_unexclude_hero_3p_weapon_mesh_model(
+                      scope_mrc, scope_mrc, blaster_child_mm, body_root_mm, filters, 1u),
+                  "v1.0.1 3P weapon un-exclude: un-excludes exact active weapon MeshModel");
+            check(swbf2vr::hooks::should_unexclude_hero_3p_weapon_mesh_model(
+                      scope_mrc, scope_mrc, weapon_scope_child_mm, blaster_child_mm, filters, 1u),
+                  "v1.0.1 3P weapon un-exclude: un-excludes direct weapon attachment child MeshModel");
+            check(!swbf2vr::hooks::should_unexclude_hero_3p_weapon_mesh_model(
+                      scope_mrc, scope_mrc, body_root_mm, 0u, filters, 1u) &&
+                      !swbf2vr::hooks::should_unexclude_hero_3p_weapon_mesh_model(
+                          scope_mrc, scope_mrc, cape_child_mm, body_root_mm, filters, 1u),
+                  "v1.0.1 3P weapon un-exclude: keeps Hero body root and non-weapon cape camera-culled");
+            check(!swbf2vr::hooks::should_unexclude_hero_3p_weapon_mesh_model(
+                      scope_mrc, other_mrc, blaster_child_mm, body_root_mm, filters, 1u) &&
+                      !swbf2vr::hooks::should_unexclude_hero_3p_weapon_mesh_model(
+                          scope_mrc, scope_mrc, blaster_child_mm, body_root_mm, nullptr, 0u),
+                  "v1.0.1 3P weapon un-exclude: rejects mismatched MRC and empty filter list");
+
+            // 7j. Hero 3P forearm+hand+finger bone mask (Right & Left arm, excludes Head/Torso/UpperArm/IK)
+            const char* hero_bones[] = {
+                "Reference",         // 0
+                "Hips",              // 1
+                "Spine",             // 2
+                "Spine2",            // 3
+                "Neck",              // 4
+                "Head",              // 5
+                "RightShoulder",     // 6
+                "RightArm",          // 7
+                "RightArmRoll",      // 8
+                "RightForeArm",      // 9
+                "RightForeArmRoll",  // 10 (parented to RightArm like Frostbite twist bones)
+                "RightHand",         // 11
+                "RightHandIndex1",   // 12
+                "RightHandThumb1",   // 13
+                "IKRightHand",       // 14 (IK helper - must NOT steal RightHand)
+                "LeftShoulder",      // 15
+                "LeftArm",           // 16
+                "LeftForeArm",       // 17
+                "LeftHand",          // 18
+                "LeftHandIndex1",    // 19
+                "Cape_01",           // 20
+            };
+            const int32_t hero_hier[] = {
+                -1, 0, 1, 2, 3, 4,
+                3, 6, 7, 7, 7, 9, 11, 11, 0,
+                3, 15, 16, 17, 18, 3,
+            };
+            constexpr uint32_t kNumHeroBones = 21u;
+            uint8_t keep_r[kNumHeroBones]{};
+            const auto rm = swbf2vr::hooks::build_hero_arm_bone_mask(
+                hero_bones, hero_hier, kNumHeroBones, false, keep_r, kNumHeroBones);
+            check(rm.valid && rm.upper_arm_idx == 7u && rm.forearm_idx == 9u && rm.hand_idx == 11u &&
+                      rm.upper_kept_count == 2u && rm.fore_kept_count == 2u && rm.hand_kept_count == 3u &&
+                      rm.kept_count == 7u,
+                  "v1.0.1 3P arm mask: resolves RightArm+Roll (Upper), RightForeArm+Roll (Fore), RightHand+fingers (Hand)");
+            check(keep_r[7] == kHeroBoneUpperArm && keep_r[8] == kHeroBoneUpperArm &&
+                      keep_r[9] == kHeroBoneForeArm && keep_r[10] == kHeroBoneForeArm &&
+                      keep_r[11] == kHeroBoneHand && keep_r[12] == kHeroBoneHand && keep_r[13] == kHeroBoneHand,
+                  "v1.0.1 3P arm mask: assigns exact 4-state bone roles across full right arm");
+            check(!keep_r[0] && !keep_r[3] && !keep_r[4] && !keep_r[5] &&
+                      !keep_r[6] && !keep_r[14] && !keep_r[16] &&
+                      !keep_r[17] && !keep_r[18] && !keep_r[20],
+                  "v1.0.1 3P arm mask: excludes Head, Neck, Spine, Clavicle/Shoulder, IK helper, LeftArm, Cape");
+
+            uint8_t keep_l[kNumHeroBones]{};
+            const auto lm = swbf2vr::hooks::build_hero_arm_bone_mask(
+                hero_bones, hero_hier, kNumHeroBones, true, keep_l, kNumHeroBones);
+            check(lm.valid && lm.upper_arm_idx == 16u && lm.forearm_idx == 17u && lm.hand_idx == 18u &&
+                      lm.upper_kept_count == 1u && lm.fore_kept_count == 1u && lm.hand_kept_count == 2u &&
+                      lm.kept_count == 4u &&
+                      keep_l[16] == kHeroBoneUpperArm && keep_l[17] == kHeroBoneForeArm &&
+                      keep_l[18] == kHeroBoneHand && keep_l[19] == kHeroBoneHand &&
+                      !keep_l[7] && !keep_l[9] && !keep_l[11],
+                  "v1.0.1 3P arm mask: left-arm selection cleanly isolates LeftArm+LeftForeArm+LeftHand+fingers");
+
+            // Non-humanoid droid skeleton gracefully disables arm reveal
+            const char* droid_bones[] = {"Root", "SphereBody", "HeadDome", "Antenna"};
+            const int32_t droid_hier[] = {-1, 0, 1, 2};
+            uint8_t keep_d[4]{};
+            check(!swbf2vr::hooks::build_hero_arm_bone_mask(droid_bones, droid_hier, 4u, false, keep_d, 4u).valid,
+                  "v1.0.1 3P arm mask: non-humanoid droid skeleton falls back gracefully");
+
+            // 7k. MeshSetLod bone-part filter: un-excludes Body/Arm MeshInstance, leaves Head/Hair culled
+            const uint16_t head_parts[] = {4u, 5u};
+            const uint16_t body_parts[] = {1u, 2u, 3u, 7u, 9u, 11u, 12u};
+            check(!swbf2vr::hooks::mesh_lod_uses_any_kept_bone(head_parts, 2u, keep_r, kNumHeroBones),
+                  "v1.0.1 3P arm inst filter: keeps Head/Hair MeshInstance excluded");
+            check(swbf2vr::hooks::mesh_lod_uses_any_kept_bone(body_parts, 7u, keep_r, kNumHeroBones),
+                  "v1.0.1 3P arm inst filter: reveals Body/Arm/Glove MeshInstance");
+
+            // 7l. Hero arm-only GPU skinning matrix builder with non-zero boneOrigin + rotation + translation
+            const float bone_org[3] = {100.0f, 20.0f, 700.0f};
+            // Bone 0 (Head): identity rotation at world (122.0, 28.4, 755.0) => local trans = (22.0, 8.4, 55.0)
+            // Bone 1 (ForeArm/Elbow): identity rotation at world (122.3, 27.6, 754.8) => local trans = (22.3, 7.6, 54.8)
+            // Bone 2 (Hand): identity rotation at world (122.4, 27.7, 754.5) => local trans = (22.4, 7.7, 54.5)
+            const float src_bones[36] = {
+                1, 0, 0, 22.0f,   0, 1, 0, 8.4f,   0, 0, 1, 55.0f,
+                1, 0, 0, 22.3f,   0, 1, 0, 7.6f,   0, 0, 1, 54.8f,
+                1, 0, 0, 22.4f,   0, 1, 0, 7.7f,   0, 0, 1, 54.5f,
+            };
+            const uint8_t mini_mask[3] = {0u, 1u, 1u};
+            const float elbow_bind[3] = {0.10f, 0.0f, 0.0f};
+            float elbow_world[3]{};
+            check(transform_point_by_frostbite_bone_3x4(elbow_bind, src_bones + 12, bone_org, elbow_world) &&
+                      near_f(elbow_world[0], 122.4f, 1e-4f) &&
+                      near_f(elbow_world[1], 27.6f, 1e-4f) &&
+                      near_f(elbow_world[2], 754.8f, 1e-4f),
+                  "v1.0.1 3P arm skinning: recovers exact world elbow joint with non-zero boneOrigin");
+
+            // 90-deg yaw around +Y + shift to VR hand
+            const float wd_rot90[16] = {
+                0, 0, -1, 0,
+                0, 1,  0, 0,
+                1, 0,  0, 0,
+                877.0f, 0.5f, 632.0f, 1.0f,
+            };
+            float dst_bones[36]{};
+            check(build_hero_arm_only_skinning_matrices(
+                      src_bones, 3u, mini_mask, wd_rot90, elbow_world, bone_org, dst_bones),
+                  "v1.0.1 3P arm skinning: builds arm-only skinning buffer cleanly");
+
+            // Kept Hand bone (bone 2) maps a finger vertex identically to transform_frostbite_point3(orig, wd_rot90)
+            const float finger_bind[3] = {0.02f, -0.03f, 0.08f};
+            float finger_orig_w[3]{};
+            float finger_expected_w[3]{};
+            float finger_actual_w[3]{};
+            check(transform_point_by_frostbite_bone_3x4(finger_bind, src_bones + 24, bone_org, finger_orig_w),
+                  "v1.0.1 3P arm skinning: orig finger world pos");
+            transform_frostbite_point3(finger_orig_w, wd_rot90, finger_expected_w);
+            check(transform_point_by_frostbite_bone_3x4(finger_bind, dst_bones + 24, bone_org, finger_actual_w) &&
+                      near_f(finger_actual_w[0], finger_expected_w[0], 1e-3f) &&
+                      near_f(finger_actual_w[1], finger_expected_w[1], 1e-3f) &&
+                      near_f(finger_actual_w[2], finger_expected_w[2], 1e-3f),
+                  "v1.0.1 3P arm skinning: kept hand/finger vertices lock millimeter-exact onto 6DOF weapon");
+
+            // Collapsed Head bone (bone 0) has zero 3x3 and maps ANY bind vertex to exact transformed elbow_new
+            float elbow_expected_w[3]{};
+            transform_frostbite_point3(elbow_world, wd_rot90, elbow_expected_w);
+            const float head_v[3] = {0.5f, 1.8f, -0.3f};
+            const float head_actual_x = dst_bones[0] * head_v[0] + dst_bones[1] * head_v[1] + dst_bones[2] * head_v[2] + dst_bones[3] + bone_org[0];
+            const float head_actual_y = dst_bones[4] * head_v[0] + dst_bones[5] * head_v[1] + dst_bones[6] * head_v[2] + dst_bones[7] + bone_org[1];
+            const float head_actual_z = dst_bones[8] * head_v[0] + dst_bones[9] * head_v[1] + dst_bones[10] * head_v[2] + dst_bones[11] + bone_org[2];
+            check(near_f(dst_bones[0], 0.0f, 1e-6f) && near_f(dst_bones[5], 0.0f, 1e-6f) && near_f(dst_bones[10], 0.0f, 1e-6f) &&
+                      near_f(head_actual_x, elbow_expected_w[0], 1e-3f) &&
+                      near_f(head_actual_y, elbow_expected_w[1], 1e-3f) &&
+                      near_f(head_actual_z, elbow_expected_w[2], 1e-3f),
+                  "v1.0.1 3P arm skinning: collapsed head/torso/leg bones converge cleanly to elbow_new (zero stretch)");
+
+            // 7m. Frostbite FNV-1 32-bit bone name hash (verified against 0x14084B780 -> 0x140808D14)
+            check(swbf2vr::hooks::frostbite_bone_name_hash("SpineX") == 0xE63FE97Au &&
+                      swbf2vr::hooks::frostbite_bone_name_hash("RightForeArm") == 0x13C48AABu &&
+                      swbf2vr::hooks::frostbite_bone_name_hash("RightHand") == 0xD8D7B6B6u &&
+                      swbf2vr::hooks::frostbite_bone_name_hash("LeftForeArm") == 0xC284D726u &&
+                      swbf2vr::hooks::frostbite_bone_name_hash("LeftHand") == 0xC7E96519u &&
+                      swbf2vr::hooks::frostbite_bone_name_hash("Head") == 0x30131667u,
+                  "v1.0.1 3P render skeleton hash: exact Frostbite FNV-1 32-bit bone hashes");
+
+            // 7n. 248-bone visual render skeleton with 107 extra facial/hair bones under Head
+            //     (exact reproduction of Leia skelBones=141 vs bodyBones=248 shift: indices #34..#62 are Hair,
+            //      while RightForeArm/RightHand live at #165/#167 — hash-based lookup must reveal ONLY Body/Arm
+            //      and keep Hair/Head MeshInstances 100% excluded!)
+            constexpr uint32_t kRenderBones = 248u;
+            std::vector<uint32_t> r_hashes(kRenderBones, 0u);
+            std::vector<int32_t> r_hier(kRenderBones, 0);
+            r_hashes[0] = swbf2vr::hooks::frostbite_bone_name_hash("Reference"); r_hier[0] = -1;
+            r_hashes[1] = swbf2vr::hooks::frostbite_bone_name_hash("Hips");      r_hier[1] = 0;
+            r_hashes[2] = swbf2vr::hooks::frostbite_bone_name_hash("Spine");     r_hier[2] = 1;
+            r_hashes[3] = swbf2vr::hooks::frostbite_bone_name_hash("Neck");      r_hier[3] = 2;
+            r_hashes[4] = swbf2vr::hooks::frostbite_bone_name_hash("Head");      r_hier[4] = 3;
+            // Indices 5..111: 107 facial/lip/eyelid/hair bones under Head (so #34..#62 are Hair!)
+            for (uint32_t i = 5u; i <= 111u; ++i) {
+                char bname[32]{};
+                std::snprintf(bname, sizeof(bname), "HairFace_%u", i);
+                r_hashes[i] = swbf2vr::hooks::frostbite_bone_name_hash(bname);
+                r_hier[i] = (i == 5u) ? 4 : static_cast<int32_t>(i - 1u);
+            }
+            // Right arm shifted past facial/hair block to #163..#172
+            r_hashes[163] = swbf2vr::hooks::frostbite_bone_name_hash("RightShoulder");    r_hier[163] = 2;
+            r_hashes[164] = swbf2vr::hooks::frostbite_bone_name_hash("RightArm");         r_hier[164] = 163;
+            r_hashes[165] = swbf2vr::hooks::frostbite_bone_name_hash("RightForeArm");     r_hier[165] = 164;
+            r_hashes[166] = swbf2vr::hooks::frostbite_bone_name_hash("RightForeArmRoll"); r_hier[166] = 164;
+            r_hashes[167] = swbf2vr::hooks::frostbite_bone_name_hash("RightHand");        r_hier[167] = 165;
+            r_hashes[168] = swbf2vr::hooks::frostbite_bone_name_hash("RightHandThumb1");  r_hier[168] = 167;
+            r_hashes[169] = swbf2vr::hooks::frostbite_bone_name_hash("RightHandIndex1");  r_hier[169] = 167;
+            // Left arm at #200..#204
+            r_hashes[200] = swbf2vr::hooks::frostbite_bone_name_hash("LeftShoulder");     r_hier[200] = 2;
+            r_hashes[201] = swbf2vr::hooks::frostbite_bone_name_hash("LeftArm");          r_hier[201] = 200;
+            r_hashes[202] = swbf2vr::hooks::frostbite_bone_name_hash("LeftForeArm");      r_hier[202] = 201;
+            r_hashes[203] = swbf2vr::hooks::frostbite_bone_name_hash("LeftHand");         r_hier[203] = 202;
+            r_hashes[204] = swbf2vr::hooks::frostbite_bone_name_hash("LeftHandIndex1");   r_hier[204] = 203;
+
+            std::array<uint8_t, kRenderBones> r_keep{};
+            const auto r_res = swbf2vr::hooks::build_hero_arm_bone_mask_by_hashes(
+                r_hashes.data(), r_hier.data(), kRenderBones, false,
+                swbf2vr::hooks::frostbite_bone_name_hash("RightForeArm"),
+                swbf2vr::hooks::frostbite_bone_name_hash("RightHand"),
+                nullptr, 0u, r_keep.data(), r_keep.size());
+            check(r_res.valid && r_res.upper_arm_idx == 164u && r_res.forearm_idx == 165u && r_res.hand_idx == 167u &&
+                      r_res.upper_kept_count == 1u && r_res.fore_kept_count == 2u && r_res.hand_kept_count == 3u &&
+                      r_res.kept_count == 6u,
+                  "v1.0.1 248-bone render mask: resolves true RightArm(#164)+RightForeArm(#165)+RightHand(#167) past facial/hair bones");
+            check(r_keep[164] == kHeroBoneUpperArm &&
+                      r_keep[165] == kHeroBoneForeArm && r_keep[166] == kHeroBoneForeArm &&
+                      r_keep[167] == kHeroBoneHand && r_keep[168] == kHeroBoneHand && r_keep[169] == kHeroBoneHand,
+                  "v1.0.1 248-bone render mask: assigns exact UpperArm/ForeArm/Hand roles across 248-bone skeleton");
+            bool any_hair_kept = false;
+            for (uint32_t i = 0; i <= 111u; ++i) {
+                if (r_keep[i] != 0u) any_hair_kept = true;
+            }
+            check(!any_hair_kept && !r_keep[163] && !r_keep[201] && !r_keep[202] && !r_keep[203],
+                  "v1.0.1 248-bone render mask: zero Head/Hair/Face/Clavicle/LeftArm bones ever kept");
+
+            const uint16_t leia_hair_parts[] = {4u, 34u, 35u, 36u, 37u, 45u, 60u};
+            const uint16_t leia_body_parts[] = {1u, 2u, 164u, 165u, 166u, 167u, 168u, 169u, 202u};
+            check(!swbf2vr::hooks::mesh_lod_uses_any_kept_bone(leia_hair_parts, 7u, r_keep.data(), kRenderBones) &&
+                      swbf2vr::hooks::mesh_lod_uses_any_kept_bone(leia_body_parts, 9u, r_keep.data(), kRenderBones),
+                  "v1.0.1 248-bone render mask: Hair MeshInstance(#34..#60) stays 100% excluded, Body/Arm MeshInstance revealed");
+
+            // 7o. MeshAsset::Name + bonePart classifier reveals Body/Arm/Hands/Jacket meshes even when
+            //     MeshSetLod::bonePartCount == 0 while strictly excluding Head/Hair/Eyes/Teeth/Cape/Vest
+            using swbf2vr::hooks::HeroBodyMeshClass;
+            check(swbf2vr::hooks::classify_hero_body_mesh_instance(
+                      "Characters/Hero/Leia/Leia_01/Leia_01_Body_Mesh", 0u, 0u, 0u, false) == HeroBodyMeshClass::IncludeArm,
+                  "v1.0.1 3P mesh classifier: includes Body mesh with bonePartCount=0 as IncludeArm");
+            check(swbf2vr::hooks::classify_hero_body_mesh_instance(
+                      "Characters/Hero/Leia/Leia_01/Leia_01_Hands_Mesh", 0u, 0u, 0u, false) == HeroBodyMeshClass::IncludeArm,
+                  "v1.0.1 3P mesh classifier: includes Hands mesh with bonePartCount=0 as IncludeArm");
+            check(swbf2vr::hooks::classify_hero_body_mesh_instance(
+                      "Characters/Hero/HanSolo/HanSolo_01/hansolo_01_jacket_mesh", 2u, 0u, 0u, false) == HeroBodyMeshClass::IncludeArm,
+                  "v1.0.1 3P mesh classifier: keeps Jacket mesh as IncludeArm (cloth stream suppressed to armOff in main views)");
+            check(swbf2vr::hooks::classify_hero_body_mesh_instance(
+                      "Characters/Hero/Leia/Leia_01/leia_orig_nab_01_vest_mesh", 1u, 0u, 0u, false) == HeroBodyMeshClass::Exclude,
+                  "v1.0.1 3P mesh classifier: excludes sleeveless cloth Vest mesh to prevent hollow chest view");
+            check(swbf2vr::hooks::classify_hero_body_mesh_instance(
+                      "Characters/Hero/Leia/Leia_01/Leia_01_Hair_Mesh", 12u, 0u, 12u, false) == HeroBodyMeshClass::Exclude &&
+                      swbf2vr::hooks::classify_hero_body_mesh_instance(
+                          "Characters/Hero/Leia/Leia_01/Leia_01_Head_Mesh", 0u, 0u, 0u, false) == HeroBodyMeshClass::Exclude &&
+                      swbf2vr::hooks::classify_hero_body_mesh_instance(
+                          "Characters/Hero/Leia/Leia_01/Leia_01_Eyes_Mesh", 0u, 0u, 0u, false) == HeroBodyMeshClass::Exclude &&
+                      swbf2vr::hooks::classify_hero_body_mesh_instance(
+                          "Characters/Hero/DarthVader/Vader_Cape_Mesh", 0u, 0u, 0u, false) == HeroBodyMeshClass::Exclude,
+                  "v1.0.1 3P mesh classifier: strictly excludes Hair, Head, Eyes, and Cape meshes");
+            check(swbf2vr::hooks::classify_hero_body_mesh_instance(
+                      "Characters/Hero/CustomHero_01_Mesh", 0u, 0u, 0u, false) == HeroBodyMeshClass::IncludeFallback &&
+                      swbf2vr::hooks::classify_hero_body_mesh_instance(
+                          "Characters/Hero/UnknownPart_Mesh", 8u, 0u, 8u, false) == HeroBodyMeshClass::Exclude,
+                  "v1.0.1 3P mesh classifier: uses fallback only for unlabeled non-head skinned meshes");
+
+            // 7p. Right-arm primary preference: prevents spawn-in/hip-idle AABB geometry (Leia R=0.28m vs L=0.19m)
+            //     from locking LeftForeArm and collapsing the weapon-holding RightForeArm+RightHand!
+            check(!swbf2vr::hooks::should_prefer_hero_left_arm(true, 0.28f, true, 0.19f),
+                  "v1.0.1 3P arm side: Leia frame-0 (R=0.28m, L=0.19m) locks primary Right arm");
+            check(!swbf2vr::hooks::should_prefer_hero_left_arm(true, 0.14f, true, 0.45f),
+                  "v1.0.1 3P arm side: standard right-handed hero locks Right arm");
+            check(swbf2vr::hooks::should_prefer_hero_left_arm(true, 0.62f, true, 0.14f),
+                  "v1.0.1 3P arm side: switches to Left arm only when Right is far (>0.50m) and Left grips (<0.20m)");
+            check(swbf2vr::hooks::should_prefer_hero_left_arm(false, 99.0f, true, 0.25f),
+                  "v1.0.1 3P arm side: falls back to Left arm if Right arm unavailable");
+            check(!swbf2vr::hooks::should_prefer_hero_left_arm(true, 0.40f, false, 99.0f),
+                  "v1.0.1 3P arm side: keeps Right arm when Left arm unavailable");
+
+            // 7q. 2-bone analytical UpperArm + ForeArm + Hand IK: seamless shoulder-to-elbow-to-wrist bridge
+            {
+                // Eye at (100, 22, 700), facing -Z (right=+X, back=+Z).
+                // Roomscale step (+0.10, 0, -0.15): eye_world = (100.10, 22.00, 699.85).
+                const float eye_w[3] = {100.10f, 22.00f, 699.85f};
+                const float right_h[3] = {1.0f, 0.0f, 0.0f};
+                const float back_h[3] = {0.0f, 0.0f, 1.0f};
+                const float head_shift[3] = {0.10f, 0.0f, -0.15f};
+                const float sh_orig_wild[3] = {100.20f, 21.95f, 699.80f};  // Too high & forward in extreme 3P anim
+                float sh_vr[3]{};
+                compute_hero_shoulder_anchor_vr(sh_orig_wild, eye_w, right_h, back_h, head_shift, 0.28f, false, sh_vr);
+                check(sh_vr[0] >= eye_w[0] + 0.159f && sh_vr[0] <= eye_w[0] + 0.251f &&
+                          sh_vr[1] <= eye_w[1] - 0.199f && sh_vr[1] >= eye_w[1] - 0.301f &&
+                          sh_vr[2] >= eye_w[2] + 0.119f && sh_vr[2] <= eye_w[2] + 0.211f,
+                      "v1.0.1 2-bone IK shoulder anchor: clamps extreme 3P shoulder cleanly behind/below eye (chin-on-chest safe)");
+
+                // 4-bone test rig with non-zero boneOrigin (100, 20, 700):
+                //   bone 0 = Head/Clavicle (Collapse)
+                //   bone 1 = RightArm      (UpperArm): shoulder at world (100.18, 21.78, 700.10)
+                //   bone 2 = RightForeArm  (ForeArm):  elbow    at world (100.20, 21.50, 700.10) -> L_upper = 0.28m
+                //   bone 3 = RightHand     (Hand):     wrist    at world (100.20, 21.50, 699.84) -> L_fore  = 0.26m
+                const float ik_org[3] = {100.0f, 20.0f, 700.0f};
+                const float ik_src[48] = {
+                    1, 0, 0, 0.00f,   0, 1, 0, 2.00f,   0, 0, 1, 0.00f,
+                    1, 0, 0, 0.18f,   0, 1, 0, 1.78f,   0, 0, 1, 0.10f,
+                    1, 0, 0, 0.20f,   0, 1, 0, 1.50f,   0, 0, 1, 0.10f,
+                    1, 0, 0, 0.20f,   0, 1, 0, 1.50f,   0, 0, 1, -0.16f,
+                };
+                const uint8_t ik_roles[4] = {
+                    kHeroBoneCollapse, kHeroBoneUpperArm, kHeroBoneForeArm, kHeroBoneHand
+                };
+                const float sh_orig[3] = {100.18f, 21.78f, 700.10f};
+                const float el_orig[3] = {100.20f, 21.50f, 700.10f};
+                const float hd_orig[3] = {100.20f, 21.50f, 699.84f};
+                const float l_upper_orig = std::sqrt(0.02f * 0.02f + 0.28f * 0.28f);
+                const float l_fore_orig = 0.26f;
+
+                // Aim weapon forward & slightly up (+0.28m up, -0.20m forward) with 25-deg yaw/pitch world_delta
+                const float ca = std::cos(0.35f), sa = std::sin(0.35f);
+                const float wd_aim[16] = {
+                    ca, 0, -sa, 0,
+                    0,  1,  0,  0,
+                    sa, 0,  ca, 0,
+                    // Shift hd_orig -> (100.14, 21.76, 699.64) (~0.46m from shoulder -> natural bent elbow!)
+                    100.14f - (hd_orig[0] * ca + hd_orig[2] * sa),
+                    21.76f - hd_orig[1],
+                    699.64f - (-hd_orig[0] * sa + hd_orig[2] * ca),
+                    1.0f,
+                };
+                const float sh_target[3] = {100.18f, 21.78f, 700.10f};
+                const float pole_r[3] = {0.55f, -0.75f, 0.35f};
+
+                float ik_dst[48]{};
+                HeroTwoBoneIkDebug dbg{};
+                check(build_hero_two_bone_ik_arm_skinning_matrices(
+                          ik_src, 4u, ik_roles, wd_aim,
+                          sh_orig, el_orig, hd_orig, sh_target, pole_r, ik_org, ik_dst, &dbg),
+                      "v1.0.1 2-bone IK: builds full UpperArm+ForeArm+Hand skinning buffer cleanly");
+
+                // 1) Hand & finger vertex stays millimeter-locked to world_delta
+                const float f_bind[3] = {0.01f, -0.02f, -0.07f};
+                float f_orig_w[3]{}, f_exp_w[3]{}, f_act_w[3]{};
+                check(transform_point_by_frostbite_bone_3x4(f_bind, ik_src + 36, ik_org, f_orig_w),
+                      "v1.0.1 2-bone IK: finger orig world pos");
+                transform_frostbite_point3(f_orig_w, wd_aim, f_exp_w);
+                check(transform_point_by_frostbite_bone_3x4(f_bind, ik_dst + 36, ik_org, f_act_w) &&
+                          near_f(f_act_w[0], f_exp_w[0], 1e-3f) &&
+                          near_f(f_act_w[1], f_exp_w[1], 1e-3f) &&
+                          near_f(f_act_w[2], f_exp_w[2], 1e-3f),
+                      "v1.0.1 2-bone IK: hand/finger vertices remain millimeter-locked to 6DOF weapon");
+
+                // 2) Wrist seam exactness: wrist joint (bind 0,0,-0.26 on ForeArm == 0,0,0 on Hand) matches to <1mm
+                const float wrist_on_fore_bind[3] = {0.0f, 0.0f, -0.26f};
+                const float zero_bind[3] = {0.0f, 0.0f, 0.0f};
+                float w_fore_w[3]{}, w_hand_w[3]{};
+                check(transform_point_by_frostbite_bone_3x4(wrist_on_fore_bind, ik_dst + 24, ik_org, w_fore_w) &&
+                          transform_point_by_frostbite_bone_3x4(zero_bind, ik_dst + 36, ik_org, w_hand_w) &&
+                          near_f(w_fore_w[0], w_hand_w[0], 1e-3f) &&
+                          near_f(w_fore_w[1], w_hand_w[1], 1e-3f) &&
+                          near_f(w_fore_w[2], w_hand_w[2], 1e-3f),
+                      "v1.0.1 2-bone IK: zero gap/seam at wrist between ForeArm and Hand");
+
+                // 3) Elbow seam exactness: elbow joint (bind 0.02,-0.28,0 on UpperArm == 0,0,0 on ForeArm) matches E_ik
+                const float elbow_on_upper_bind[3] = {0.02f, -0.28f, 0.0f};
+                float el_upper_w[3]{}, el_fore_w[3]{};
+                check(transform_point_by_frostbite_bone_3x4(elbow_on_upper_bind, ik_dst + 12, ik_org, el_upper_w) &&
+                          transform_point_by_frostbite_bone_3x4(zero_bind, ik_dst + 24, ik_org, el_fore_w) &&
+                          near_f(el_upper_w[0], el_fore_w[0], 1e-3f) &&
+                          near_f(el_upper_w[1], el_fore_w[1], 1e-3f) &&
+                          near_f(el_upper_w[2], el_fore_w[2], 1e-3f) &&
+                          near_f(el_fore_w[0], dbg.elbow_ik[0], 1e-3f) &&
+                          near_f(el_fore_w[1], dbg.elbow_ik[1], 1e-3f) &&
+                          near_f(el_fore_w[2], dbg.elbow_ik[2], 1e-3f),
+                      "v1.0.1 2-bone IK: zero gap/seam at elbow between UpperArm and ForeArm");
+
+                // 4) Shoulder anchor exactness + unstretched anatomical lengths + downward-outward elbow bend
+                float sh_upper_w[3]{};
+                check(transform_point_by_frostbite_bone_3x4(zero_bind, ik_dst + 12, ik_org, sh_upper_w) &&
+                          near_f(sh_upper_w[0], sh_target[0], 1e-3f) &&
+                          near_f(sh_upper_w[1], sh_target[1], 1e-3f) &&
+                          near_f(sh_upper_w[2], sh_target[2], 1e-3f),
+                      "v1.0.1 2-bone IK: UpperArm stays locked to VR shoulder socket");
+                const float len_u_actual = std::sqrt(
+                    (el_upper_w[0] - sh_upper_w[0]) * (el_upper_w[0] - sh_upper_w[0]) +
+                    (el_upper_w[1] - sh_upper_w[1]) * (el_upper_w[1] - sh_upper_w[1]) +
+                    (el_upper_w[2] - sh_upper_w[2]) * (el_upper_w[2] - sh_upper_w[2]));
+                const float len_f_actual = std::sqrt(
+                    (w_fore_w[0] - el_fore_w[0]) * (w_fore_w[0] - el_fore_w[0]) +
+                    (w_fore_w[1] - el_fore_w[1]) * (w_fore_w[1] - el_fore_w[1]) +
+                    (w_fore_w[2] - el_fore_w[2]) * (w_fore_w[2] - el_fore_w[2]));
+                check(near_f(len_u_actual, l_upper_orig, 2e-3f) &&
+                          near_f(len_f_actual, l_fore_orig, 2e-3f) &&
+                          near_f(dbg.scale_upper, 1.0f, 1e-3f) &&
+                          near_f(dbg.scale_fore, 1.0f, 1e-3f) &&
+                          dbg.elbow_ik[1] < sh_target[1] - 0.05f &&
+                          dbg.elbow_ik[0] > sh_target[0] + 0.02f,
+                      "v1.0.1 2-bone IK: exact unstretched lengths & natural downward-outward right elbow bend");
+
+                // 5) Collapsed Head/Clavicle bone converges cleanly to shoulder S_eff (zero stretch at shoulder)
+                const float any_v[3] = {0.4f, 1.7f, -0.5f};
+                const float col_x = ik_dst[0] * any_v[0] + ik_dst[1] * any_v[1] + ik_dst[2] * any_v[2] + ik_dst[3] + ik_org[0];
+                const float col_y = ik_dst[4] * any_v[0] + ik_dst[5] * any_v[1] + ik_dst[6] * any_v[2] + ik_dst[7] + ik_org[1];
+                const float col_z = ik_dst[8] * any_v[0] + ik_dst[9] * any_v[1] + ik_dst[10] * any_v[2] + ik_dst[11] + ik_org[2];
+                check(near_f(col_x, dbg.shoulder_eff[0], 1e-3f) &&
+                          near_f(col_y, dbg.shoulder_eff[1], 1e-3f) &&
+                          near_f(col_z, dbg.shoulder_eff[2], 1e-3f),
+                      "v1.0.1 2-bone IK: collapsed torso/head/clavicle converge to shoulder socket (zero stretch)");
+
+                // 6) Full over-extension reach (0.66m > 0.54m) shares gentle stretch smoothly without detaching shoulder
+                const float wd_reach[16] = {
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    sh_target[0] - hd_orig[0],
+                    sh_target[1] - hd_orig[1],
+                    (sh_target[2] - 0.66f) - hd_orig[2],
+                    1.0f,
+                };
+                HeroTwoBoneIkDebug dbg_reach{};
+                check(build_hero_two_bone_ik_arm_skinning_matrices(
+                          ik_src, 4u, ik_roles, wd_reach,
+                          sh_orig, el_orig, hd_orig, sh_target, pole_r, ik_org, ik_dst, &dbg_reach) &&
+                          near_f(dbg_reach.shoulder_eff[0], sh_target[0], 2e-3f) &&
+                          near_f(dbg_reach.shoulder_eff[2], sh_target[2], 2e-3f) &&
+                          dbg_reach.scale_upper > 1.10f && dbg_reach.scale_upper < 1.35f &&
+                          dbg_reach.scale_fore > 1.10f && dbg_reach.scale_fore < 1.35f,
+                      "v1.0.1 2-bone IK: extended 0.66m reach shares gentle stretch and keeps shoulder anchored");
+
+                // 7) Distal wrist/cuff bridge (kHeroBoneForeArmDistal) on extreme 90-deg Han-Solo gunslinger bend:
+                //    3P forearm points straight DOWN (-Y), VR IK forearm points straight FORWARD (-Z) -> ~90 deg swing.
+                const float g_src[60] = {
+                    1, 0, 0, 0.00f,   0, 1, 0, 2.00f,   0, 0, 1, 0.00f,   // 0: Collapse
+                    1, 0, 0, 0.18f,   0, 1, 0, 1.78f,   0, 0, 1, 0.12f,   // 1: UpperArm (shoulder)
+                    1, 0, 0, 0.18f,   0, 1, 0, 1.50f,   0, 0, 1, 0.12f,   // 2: ForeArm (elbow)
+                    1, 0, 0, 0.18f,   0, 1, 0, 1.24f,   0, 0, 1, 0.12f,   // 3: ForeArmDistal (cuff at wrist)
+                    1, 0, 0, 0.18f,   0, 1, 0, 1.24f,   0, 0, 1, 0.12f,   // 4: Hand (bare wrist/hand)
+                };
+                const uint8_t g_roles[5] = {
+                    kHeroBoneCollapse, kHeroBoneUpperArm, kHeroBoneForeArm, kHeroBoneForeArmDistal, kHeroBoneHand
+                };
+                const float g_sh[3] = {100.18f, 21.78f, 700.12f};
+                const float g_el[3] = {100.18f, 21.50f, 700.12f};
+                const float g_hd[3] = {100.18f, 21.24f, 700.12f};  // 3P forearm points straight -Y!
+                // Translate hand forward & up to (100.18, 21.50, 699.86) with identity rotation so IK forearm points straight -Z!
+                const float wd_gunslinger[16] = {
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    0.0f, 21.50f - 21.24f, 699.86f - 700.12f, 1.0f,
+                };
+                const float pole_down[3] = {0.0f, -1.0f, 0.0f};
+                float g_dst[60]{};
+                HeroTwoBoneIkDebug dbg_g{};
+                check(build_hero_two_bone_ik_arm_skinning_matrices(
+                          g_src, 5u, g_roles, wd_gunslinger,
+                          g_sh, g_el, g_hd, g_sh, pole_down, ik_org, g_dst, &dbg_g),
+                      "v1.0.1 2-bone IK distal wrist bridge: builds 5-role Han Solo gunslinger arm cleanly");
+                float g_distal_w[3]{}, g_hand_w[3]{};
+                check(transform_point_by_frostbite_bone_3x4(zero_bind, g_dst + 36, ik_org, g_distal_w) &&
+                          transform_point_by_frostbite_bone_3x4(zero_bind, g_dst + 48, ik_org, g_hand_w) &&
+                          near_f(g_distal_w[0], g_hand_w[0], 1e-3f) &&
+                          near_f(g_distal_w[1], g_hand_w[1], 1e-3f) &&
+                          near_f(g_distal_w[2], g_hand_w[2], 1e-3f),
+                      "v1.0.1 2-bone IK distal wrist bridge: exact 0mm wrist seam between ForeArmDistal cuff and Hand");
+                // Verify ForeArmDistal bisects the ~90-deg swing (~45 deg from Hand's -Y axis toward ForeArm's -Z axis)
+                const float hand_axis_y[3] = {g_dst[48 + 1], g_dst[48 + 5], g_dst[48 + 9]};
+                const float distal_axis_y[3] = {g_dst[36 + 1], g_dst[36 + 5], g_dst[36 + 9]};
+                const float fore_axis_y[3] = {g_dst[24 + 1], g_dst[24 + 5], g_dst[24 + 9]};
+                const float dot_hd = hand_axis_y[0] * distal_axis_y[0] + hand_axis_y[1] * distal_axis_y[1] + hand_axis_y[2] * distal_axis_y[2];
+                const float dot_df = distal_axis_y[0] * fore_axis_y[0] + distal_axis_y[1] * fore_axis_y[1] + distal_axis_y[2] * fore_axis_y[2];
+                check(dbg_g.wrist_swing_deg > 80.0f && dbg_g.wrist_swing_deg < 100.0f &&
+                          dot_hd > 0.65f && dot_hd < 0.77f &&
+                          dot_df > 0.65f && dot_df < 0.77f,
+                      "v1.0.1 2-bone IK distal wrist bridge: cleanly bisects 90-deg wrist kink into 45+45 deg");
+
+                // 8) Extra unnamed/helper descendant of RightArm (#145) is kept instead of collapsed to shoulder
+                std::array<uint32_t, 12> uh{};
+                std::array<int32_t, 12> up{};
+                up.fill(0);
+                uh[0] = swbf2vr::hooks::frostbite_bone_name_hash("Hips");          up[0] = -1;
+                uh[1] = swbf2vr::hooks::frostbite_bone_name_hash("RightShoulder"); up[1] = 0;
+                uh[2] = swbf2vr::hooks::frostbite_bone_name_hash("RightArm");      up[2] = 1;
+                uh[3] = swbf2vr::hooks::frostbite_bone_name_hash("RightArmHelperSleeve"); up[3] = 2;
+                uh[4] = swbf2vr::hooks::frostbite_bone_name_hash("RightForeArm");  up[4] = 2;
+                uh[5] = swbf2vr::hooks::frostbite_bone_name_hash("RightHand");     up[5] = 4;
+                std::array<uint8_t, 12> umask{};
+                const auto ures = swbf2vr::hooks::build_hero_arm_bone_mask_by_hashes(
+                    uh.data(), up.data(), 6u, false, 0u, 0u, nullptr, 0u, umask.data(), umask.size());
+                check(ures.valid && umask[1] == kHeroBoneCollapse &&
+                          umask[2] == kHeroBoneUpperArm && umask[3] == kHeroBoneUpperArm &&
+                          umask[4] == kHeroBoneForeArm && umask[5] == kHeroBoneHand,
+                      "v1.0.1 248-bone render mask: captures custom UpperArm helper descendants while keeping Shoulder collapsed");
+
+                // 9) Non-cloth GPU-skinned LOD fallback selector for cloth meshes (e.g. hansolo_01_jacket_mesh)
+                const uint32_t all_skinned[6] = {1u, 1u, 1u, 1u, 1u, 1u};
+                const uint32_t gap_skinned[6] = {1u, 0xFFFFFFFFu, 0u, 1u, 1u, 1u};
+                check(swbf2vr::hooks::select_hero_non_cloth_skinned_lod(1u, 6u, all_skinned) == 1 &&
+                          swbf2vr::hooks::select_hero_non_cloth_skinned_lod(2u, 6u, all_skinned) == 2 &&
+                          swbf2vr::hooks::select_hero_non_cloth_skinned_lod(5u, 6u, all_skinned) == 5 &&
+                          swbf2vr::hooks::select_hero_non_cloth_skinned_lod(1u, 6u, gap_skinned) == 3 &&
+                          swbf2vr::hooks::select_hero_non_cloth_skinned_lod(6u, 6u, all_skinned) == -1 &&
+                          swbf2vr::hooks::select_hero_non_cloth_skinned_lod(0u, 6u, all_skinned) == -1,
+                      "v1.0.1 cloth LOD fallback: picks highest-detail non-cloth GPU-skinned LOD cleanly");
+
+                // 10) ClothWrappingGPU skinning-only override (routes Han Solo's 6-LOD jacket to queue 3+mode)
+                const auto cg_mode2 = swbf2vr::hooks::decide_hero_cloth_gpu_override(true, 2u, 1u, true);
+                const auto cg_mode0 = swbf2vr::hooks::decide_hero_cloth_gpu_override(true, 0u, 1u, true);
+                const auto cg_mode1 = swbf2vr::hooks::decide_hero_cloth_gpu_override(true, 1u, 1u, true);
+                const auto cg_nobones = swbf2vr::hooks::decide_hero_cloth_gpu_override(true, 2u, 0u, true);
+                const auto cg_cpu = swbf2vr::hooks::decide_hero_cloth_gpu_override(false, 2u, 1u, true);
+                const auto cg_noarm = swbf2vr::hooks::decide_hero_cloth_gpu_override(true, 2u, 1u, false);
+                const auto cg_badmode = swbf2vr::hooks::decide_hero_cloth_gpu_override(true, 3u, 1u, true);
+                check(cg_mode2.use_gpu_arm_skinning && cg_mode2.target_queue_index == 5u &&
+                          cg_mode0.use_gpu_arm_skinning && cg_mode0.target_queue_index == 3u &&
+                          !cg_mode1.use_gpu_arm_skinning && !cg_nobones.use_gpu_arm_skinning &&
+                          !cg_cpu.use_gpu_arm_skinning && !cg_noarm.use_gpu_arm_skinning &&
+                          !cg_badmode.use_gpu_arm_skinning,
+                      "v1.0.1 ClothWrappingGPU override: routes skinned GPU cloth mode 0/2 to queue 3/5 and rejects anchor/CPU/boneless");
+
+                // 11) Typeless MainTexture -> concrete typed RTV format mapping for GameRenderer::merge HUD clear
+                check(swbf2vr::xr::make_rtv_format(DXGI_FORMAT_R16G16B16A16_TYPELESS) == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                          swbf2vr::xr::make_rtv_format(DXGI_FORMAT_R10G10B10A2_TYPELESS) == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                          swbf2vr::xr::make_rtv_format(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                          swbf2vr::xr::make_rtv_format(DXGI_FORMAT_B8G8R8A8_TYPELESS) == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                          swbf2vr::xr::make_rtv_format(DXGI_FORMAT_R32G32B32A32_TYPELESS) == DXGI_FORMAT_R32G32B32A32_FLOAT &&
+                          swbf2vr::xr::make_rtv_format(DXGI_FORMAT_R11G11B10_FLOAT) == DXGI_FORMAT_R11G11B10_FLOAT &&
+                          swbf2vr::xr::make_rtv_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT,
+                      "v1.0.1 HUD MainTexture RTV clear: maps typeless Frostbite render targets to concrete RTV formats");
+
+                // 12) Lightsaber / melee Hero mesh discovery + RightHand grip pivot policy
+                check(swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("Characters/Hero/Luke/luke_lightsaber_01_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("weapons/darthmaul_saber_hilt_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("kylo_crossguard_blade_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("wep_melee_electrostaff_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("Characters/Hero/Luke/luke_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("luke_01_tunic_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("heads_luke_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("hair_luke_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("vader_cape_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name("yavin_tree_trunk_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_or_weapon_mesh_name(nullptr),
+                      "v1.0.1 lightsaber/melee Hero weapon mesh classifier matches sabers/hilts/blades and rejects body/env");
+
+                const float han_blaster_sz[3] = {0.34f, 0.36f, 0.28f};
+                const float saber_sz[3] = {0.12f, 1.25f, 0.14f};
+                const float zero_sz[3] = {0.0f, 0.0f, 0.0f};
+                check(!swbf2vr::hooks::should_use_hero_hand_as_weapon_pivot(false, han_blaster_sz) &&
+                          swbf2vr::hooks::should_use_hero_hand_as_weapon_pivot(false, saber_sz) &&
+                          swbf2vr::hooks::should_use_hero_hand_as_weapon_pivot(true, zero_sz) &&
+                          swbf2vr::hooks::should_use_hero_hand_as_weapon_pivot(true, han_blaster_sz),
+                      "v1.0.1 Hero grip pivot policy keeps compact blasters on AABB and switches body-only/lightsabers (>0.70m) to RightHand");
+
+                check(swbf2vr::hooks::classify_hero_body_mesh_instance("luke_01_tunic_mesh", 2u, 0u, 0u, false) ==
+                              swbf2vr::hooks::HeroBodyMeshClass::IncludeArm &&
+                          swbf2vr::hooks::classify_hero_body_mesh_instance("luke_lightsaber_hilt_mesh", 1u, 0u, 0u, false) ==
+                              swbf2vr::hooks::HeroBodyMeshClass::IncludeArm &&
+                          swbf2vr::hooks::classify_hero_body_mesh_instance("heads_luke_01_mesh", 1u, 0u, 1u, false) ==
+                              swbf2vr::hooks::HeroBodyMeshClass::Exclude &&
+                          swbf2vr::hooks::classify_hero_body_mesh_instance("hair_luke_01_mesh", 1u, 0u, 1u, false) ==
+                              swbf2vr::hooks::HeroBodyMeshClass::Exclude,
+                      "v1.0.1 Hero body mesh classifier reveals Luke tunic/saber-in-body while keeping head/hair culled");
+
+                // 13) Lightsaber / melee Hero bone-attachment classifier & transform gate (TransformManager + GameAnimatable)
+                using BoneCls = swbf2vr::hooks::HeroAttachBoneClass;
+                check(swbf2vr::engine::offsets::kSoldierEntityAnim3pCompOffset == 0x0418u &&
+                          swbf2vr::engine::offsets::kTransformInstanceParentOffset == 0x0018u,
+                      "v1.0.1 Frostbite 3P anim component (0x418) and TransformInstance parent (0x18) offsets match static RE");
+
+                // Right-handed Hero (default)
+                check(swbf2vr::hooks::classify_hero_attached_bone_name("RightHand", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightHandAttach", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Wep_Root", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("WeaponRoot", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Lightsaber", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Saber_Hilt", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightWrist", false) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Head", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Neck", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Spine1", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Hips", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Root", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Trajectory", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Cape", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightArm", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightForeArm", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightShoulder", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("LeftHand", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("LeftHandAttach", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Holster_Wep", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Back_Weapon", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Belt_Saber", false) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Attach_01", false) == BoneCls::Unknown &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Props_Custom", false) == BoneCls::Unknown &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("", false) == BoneCls::Unknown &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name(nullptr, false) == BoneCls::Unknown,
+                      "v1.0.1 Hero bone-attachment classifier (right-handed) separates held saber/hand from body/holster/opposite");
+
+                // Left-handed Hero
+                check(swbf2vr::hooks::classify_hero_attached_bone_name("LeftHand", true) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("LeftHandAttach", true) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Wep_Root", true) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Weapon_Root", true) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Saber_Attach", true) == BoneCls::WeaponOrHand &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightHand", true) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightHandAttach", true) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("RightWeapon", true) == BoneCls::ExcludedBody &&
+                          swbf2vr::hooks::classify_hero_attached_bone_name("Wep_R_01", true) == BoneCls::ExcludedBody,
+                      "v1.0.1 Hero bone-attachment classifier (left-handed) mirrors hand/opposite exclusions cleanly");
+
+                // Transform gate (hand proximity + non-degenerate affine including Yoda uniform scale)
+                const float hand_pos[3] = {10.0f, 1.4f, -3.0f};
+                auto make_bone_tf = [](float scale, float x, float y, float z) {
+                    return std::array<float, 16>{
+                        scale, 0.0f,  0.0f,  0.0f,
+                        0.0f,  scale, 0.0f,  0.0f,
+                        0.0f,  0.0f,  scale, 0.0f,
+                        x,     y,     z,     1.0f,
+                    };
+                };
+                const auto tf_near = make_bone_tf(1.0f, 10.15f, 1.4f, -3.0f);    // 0.15m
+                const auto tf_mid = make_bone_tf(1.0f, 10.85f, 1.4f, -3.0f);     // 0.85m
+                const auto tf_far = make_bone_tf(1.0f, 12.00f, 1.4f, -3.0f);     // 2.00m
+                const auto tf_unk_ok = make_bone_tf(1.0f, 10.20f, 1.4f, -3.0f);  // 0.20m (<= 0.35m)
+                const auto tf_unk_far = make_bone_tf(1.0f, 10.50f, 1.4f, -3.0f); // 0.50m (> 0.35m)
+                const auto tf_excl = make_bone_tf(1.0f, 10.05f, 1.4f, -3.0f);    // 0.05m
+                const auto tf_yoda = make_bone_tf(0.70f, 10.10f, 1.4f, -3.0f);   // 0.7x scaled affine
+                const auto tf_zero = make_bone_tf(0.0f, 10.05f, 1.4f, -3.0f);    // degenerate zero basis
+                auto tf_nan = make_bone_tf(1.0f, 10.05f, 1.4f, -3.0f);
+                tf_nan[12] = std::numeric_limits<float>::quiet_NaN();
+                check(swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_near.data(), hand_pos) &&
+                          swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_mid.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_far.data(), hand_pos) &&
+                          swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::Unknown, tf_unk_ok.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::Unknown, tf_unk_far.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::ExcludedBody, tf_excl.data(), hand_pos) &&
+                          swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_yoda.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_zero.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_nan.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, nullptr, hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_attached_bone_transform(BoneCls::WeaponOrHand, tf_near.data(), nullptr),
+                      "v1.0.1 Hero bone-attachment transform gate validates proximity, uniform scale (Yoda), and rejects degenerate/far/excluded");
+
+                // 14) Multi-path Darth Maul / throwable lightsaber support: SubsetTransform offsets,
+                //     AntAnimatable scoped vs unscoped gate, strict saber asset matcher, & unparented MRC gate
+                check(swbf2vr::engine::offsets::kTransformInstanceChildrenOffset == 0x0048u &&
+                          swbf2vr::engine::offsets::kTransformInstanceStaticStateOffset == 0x0020u &&
+                          swbf2vr::engine::offsets::kSubsetTransformOriginOffset == 0x00D0u &&
+                          swbf2vr::engine::offsets::kSubsetTransformOutBonesOffset == 0x00E8u &&
+                          swbf2vr::engine::offsets::kSubsetTransformOutBoneCountOffset == 0x00F0u &&
+                          swbf2vr::engine::offsets::kSubsetTransformHasOriginOffset == 0x00F6u,
+                      "v1.0.1 Frostbite TransformInstance/SubsetTransform offsets match static RE");
+
+                // AntAnimatable scoped vs unscoped bone output gate:
+                // - inside updateBoneOutputs/updateBoundEntity (scoped=true): allows WeaponOrHand AND Unknown <= 0.35m
+                // - outside those scopes (scoped=false, e.g. GameAnimatable::getBoneTransform 0x140D04D00):
+                //   strictly requires explicit WeaponOrHand (never Unknown/ExcludedBody)
+                check(swbf2vr::hooks::should_transform_hero_anim_bone_output(BoneCls::WeaponOrHand, true, tf_near.data(), hand_pos) &&
+                          swbf2vr::hooks::should_transform_hero_anim_bone_output(BoneCls::Unknown, true, tf_unk_ok.data(), hand_pos) &&
+                          swbf2vr::hooks::should_transform_hero_anim_bone_output(BoneCls::WeaponOrHand, false, tf_near.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_anim_bone_output(BoneCls::Unknown, false, tf_unk_ok.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_anim_bone_output(BoneCls::ExcludedBody, true, tf_excl.data(), hand_pos) &&
+                          !swbf2vr::hooks::should_transform_hero_anim_bone_output(BoneCls::ExcludedBody, false, tf_excl.data(), hand_pos),
+                      "v1.0.1 AntAnimatable bone gate allows WeaponOrHand unscoped while keeping Unknown restricted to bone-output scopes");
+
+                // Strict lightsaber/melee asset name matcher (accepts Darth Maul saber/handle/hilt, rejects blasters/body/env)
+                check(swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("Weapons/Heroes/darthmaul_lightsaber_01_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("maul_saber_handle_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("vader_saber_body_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("kylo_crossguard_blade_mesh") &&
+                          swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("darthmaul_weapon_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("wep_e11_blaster_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("wep_dl44_pistol_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("darthmaul_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("heads_darthmaul_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("darthmaul_01_skirt_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("holster_lightsaber_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("gameplay/kits/hero/darthvader/projectile_darthvader_saberthrow_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name("stormtrooper_01_mesh") &&
+                          !swbf2vr::hooks::is_hero_melee_saber_strict_mesh_name(nullptr),
+                      "v1.0.1 strict saber mesh matcher accepts Maul/Vader/Kylo saber hilts/handles and rejects blasters/body/holsters");
+
+                // Stateless unparented Hero lightsaber MRC gate (Pipeline C)
+                const uintptr_t kCharMrc = 0x100000ull;
+                const uintptr_t kSaberMrc = 0x200000ull;
+                const uintptr_t kLocalPp = 0x300000ull;
+                const uintptr_t kEnemyPp = 0x400000ull;
+                check(swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, 0ull, -1, 4u, true, 0.25f) &&
+                      swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, kLocalPp, -1, 0u, true, 0.80f) &&
+                      // Reject when direct bone-attach already active (Luke -> no double transform)
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 1ull, kSaberMrc, kCharMrc, kLocalPp, 0ull, -1, 4u, true, 0.25f) &&
+                      // Reject bone-attached child of local_pp (already handled by MultiTransform::getBoneTransform)
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, kLocalPp, 184, 0u, true, 0.25f) &&
+                      // Reject enemy-parented weapon strictly
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, kEnemyPp, -1, 4u, true, 0.25f) &&
+                      // Auto-release on Furious Throw (> 1.35m from hand)
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, 0ull, -1, 4u, true, 2.50f) &&
+                      // Reject humanoid character skeletons (> 32 bones), Hero's own body MRC, blaster Heroes, non-saber names
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, 0ull, -1, 248u, true, 0.25f) &&
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kCharMrc, kCharMrc, kLocalPp, 0ull, -1, 4u, true, 0.25f) &&
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          false, 0ull, kSaberMrc, kCharMrc, kLocalPp, 0ull, -1, 4u, true, 0.25f) &&
+                      !swbf2vr::hooks::should_accept_unparented_hero_saber_mrc(
+                          true, 0ull, kSaberMrc, kCharMrc, kLocalPp, 0ull, -1, 4u, false, 0.25f),
+                      "v1.0.1 unparented saber MRC gate accepts held Maul saber, auto-releases on throw, and blocks Luke/enemies/blasters/bodies");
+            }
+
+            // 7u. Lightsaber/melee Hero fist-basis alignment + anatomical 90-deg upper-arm/forearm IK
+            {
+                // 1) Standard upright Right hand: wrist=(0,0,0), elbow=(0,0,+0.26), middle=(0,0,-0.08),
+                //    index=(0,+0.035,-0.08), pinky=(0,-0.035,-0.08), thumb=(-0.03,+0.04,-0.05).
+                const float r_hand[3]  = {0.0f, 0.0f, 0.0f};
+                const float r_elbow[3] = {0.0f, 0.0f, 0.26f};
+                const float r_idx[3]   = {0.0f, 0.035f, -0.08f};
+                const float r_mid[3]   = {0.0f, 0.0f, -0.08f};
+                const float r_pnk[3]   = {0.0f, -0.035f, -0.08f};
+                const float r_thb[3]   = {-0.03f, 0.04f, -0.05f};
+                float b_right[9]{};
+                check(compute_hero_hand_fist_basis(r_hand, r_elbow, r_idx, r_mid, r_pnk, r_thb, b_right) &&
+                          near_f(b_right[0], 1.0f, 1e-3f) && near_f(b_right[1], 0.0f, 1e-3f) && near_f(b_right[2], 0.0f, 1e-3f) &&
+                          near_f(b_right[3], 0.0f, 1e-3f) && near_f(b_right[4], 1.0f, 1e-3f) && near_f(b_right[5], 0.0f, 1e-3f) &&
+                          near_f(b_right[6], 0.0f, 1e-3f) && near_f(b_right[7], 0.0f, 1e-3f) && near_f(b_right[8], 1.0f, 1e-3f),
+                      "v1.0.1 fist basis: upright right-hand fist yields exact identity SO(3) [right=+X, up=+Y, back=+Z]");
+
+                // 2) Upright Left hand (palm faces +X, thumb still +Y): yields exact same right-handed basis!
+                const float l_thb[3] = {0.03f, 0.04f, -0.05f};
+                float b_left[9]{};
+                check(compute_hero_hand_fist_basis(r_hand, r_elbow, r_idx, r_mid, r_pnk, l_thb, b_left) &&
+                          near_f(b_left[0], 1.0f, 1e-3f) && near_f(b_left[4], 1.0f, 1e-3f) && near_f(b_left[8], 1.0f, 1e-3f),
+                      "v1.0.1 fist basis: upright left-hand fist yields identical right-handed SO(3) without sign flip");
+
+                // 3) Fallbacks & rejection guards
+                float b_nomid[9]{};
+                float b_thb_only[9]{};
+                float b_fail[9]{};
+                const float bad_elbow[3] = {0.0f, 0.0f, 0.03f};
+                check(compute_hero_hand_fist_basis(r_hand, r_elbow, r_idx, nullptr, r_pnk, nullptr, b_nomid) &&
+                          near_f(b_nomid[4], 1.0f, 1e-3f) && near_f(b_nomid[8], 1.0f, 1e-3f) &&
+                          compute_hero_hand_fist_basis(r_hand, r_elbow, nullptr, nullptr, r_pnk, r_thb, b_thb_only) &&
+                          b_thb_only[4] > 0.90f &&
+                          !compute_hero_hand_fist_basis(r_hand, r_elbow, nullptr, nullptr, nullptr, nullptr, b_fail) &&
+                          !compute_hero_hand_fist_basis(r_hand, bad_elbow, r_idx, r_mid, r_pnk, r_thb, b_fail),
+                      "v1.0.1 fist basis: handles missing middle/index fallbacks and rejects missing knuckles or bogus elbow");
+
+                // 4) Darth Vader 3P downward-hanging twisted idle stance -> natural 90-deg VR saber pose:
+                //    Eye at (120, 28, 750), facing -Z; 3P arm hangs straight DOWN (-Y) with fist rolled
+                //    sideways (thumb pointing +X instead of +Y, palm pointing -Y instead of -Z).
+                const float base_eye[16] = {
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    120.0f, 28.0f, 750.0f, 1.0f,
+                };
+                const float v_org[3] = {120.0f, 26.0f, 750.0f};
+                const float v_sh[3]  = {120.20f, 27.68f, 750.25f};  // slouched 3P shoulder (dyE=-0.32, fwd=-0.25)
+                const float v_el[3]  = {120.22f, 27.40f, 750.25f};  // L_upper ~= 0.28m
+                const float v_hd[3]  = {120.22f, 27.14f, 750.25f};  // L_fore  = 0.26m pointing straight DOWN (-Y)!
+                // 3P fist: middle knuckle straight down (-Y), index at +X, pinky at -X (thumb pointing +X!)
+                const float v_mid[3] = {120.22f, 27.06f, 750.25f};
+                const float v_idx[3] = {120.255f, 27.06f, 750.25f};
+                const float v_pnk[3] = {120.185f, 27.06f, 750.25f};
+                const float v_thb[3] = {120.26f, 27.09f, 750.22f};
+                // Saber emitter tip sits 0.30m past the thumb-side of the fist (+X in Vader's 3P idle)
+                const float v_tip[3] = {120.52f, 27.14f, 750.25f};
+
+                float v_fist_basis[9]{};
+                check(compute_hero_hand_fist_basis(v_hd, v_el, v_idx, v_mid, v_pnk, v_thb, v_fist_basis) &&
+                          near_f(v_fist_basis[3], 1.0f, 1e-3f) && near_f(v_fist_basis[7], 1.0f, 1e-3f),
+                      "v1.0.1 Vader 3P fist basis: accurately recovers sideways thumb-up (+X) and downward palm (-Y)");
+
+                // Player holds VR controller naturally at 90-deg elbow height: right=+0.20, dyE=-0.46, fwd=+0.20
+                FirstPersonWeaponDelta d_saber{};
+                d_saber.apply_hand_6dof = true;
+                d_saber.hand_offset_from_head = {0.20f, -0.46f, -0.20f};
+                d_saber.hand_orient = {0.0f, 0.0f, 0.0f, 1.0f};  // level forward -Z, thumb strictly UP +Y
+
+                float wd_no_align[16]{};
+                float tgt_no_align[3]{};
+                float wd_aligned[16]{};
+                float tgt_aligned[3]{};
+                check(compute_third_person_weapon_mesh_delta(
+                          base_eye, d_saber, v_hd, 1.0f, wd_no_align, tgt_no_align, nullptr) &&
+                      compute_third_person_weapon_mesh_delta(
+                          base_eye, d_saber, v_hd, 1.0f, wd_aligned, tgt_aligned, v_fist_basis),
+                      "v1.0.1 Vader 3P mesh delta: computes both unaligned (blaster) and fist-aligned (saber) deltas");
+
+                // Blaster path (nullptr) stays clamped to y >= -0.38, z <= -0.26; saber path allows natural -0.46 / -0.20!
+                check(near_f(tgt_no_align[1] - 28.0f, -0.38f, 1e-3f) &&
+                          near_f(tgt_no_align[2] - 750.0f, -0.26f, 1e-3f) &&
+                          near_f(tgt_aligned[1] - 28.0f, -0.46f, 1e-3f) &&
+                          near_f(tgt_aligned[2] - 750.0f, -0.20f, 1e-3f),
+                      "v1.0.1 saber hand clamp: allows natural 90-deg elbow height (-0.46m/-0.20m) while preserving blaster clamp (-0.38m/-0.26m)");
+
+                // Verify aligned fist rotates thumb-up -> +Y, middle knuckle -> -Z, and saber blade -> straight UP (+Y) rigidly!
+                float mid_new[3]{}, idx_new[3]{}, pnk_new[3]{}, hd_new[3]{}, tip_new[3]{};
+                transform_frostbite_point3(v_hd,  wd_aligned, hd_new);
+                transform_frostbite_point3(v_mid, wd_aligned, mid_new);
+                transform_frostbite_point3(v_idx, wd_aligned, idx_new);
+                transform_frostbite_point3(v_pnk, wd_aligned, pnk_new);
+                transform_frostbite_point3(v_tip, wd_aligned, tip_new);
+                const float f_fwd_z = (mid_new[2] - hd_new[2]) / 0.08f;
+                const float f_up_y  = (idx_new[1] - pnk_new[1]) / 0.07f;
+                const float blade_dx = tip_new[0] - hd_new[0];
+                const float blade_dy = tip_new[1] - hd_new[1];
+                const float blade_dz = tip_new[2] - hd_new[2];
+                const float blade_len = std::sqrt(blade_dx * blade_dx + blade_dy * blade_dy + blade_dz * blade_dz);
+                check(f_fwd_z < -0.999f && f_up_y > 0.999f &&
+                          blade_dy > 0.299f && near_f(blade_len, 0.30f, 1e-3f),
+                      "v1.0.1 saber fist alignment: fist points straight forward (-Z), thumb strictly ON TOP (+Y), and blade rises rigidly upright (+Y)");
+
+                // Verify ergonomic shoulder anchor + downward elbow pole + 2-bone IK:
+                //   - Shoulder sits anatomically at dyE in [-0.24,-0.20] and s_back in [0.12,0.16] (chin-on-chest safe)
+                //   - Without fist alignment: wSwing > 70 deg (the broken Vader wrist kink!)
+                //   - With fist alignment: wSwing < 15 deg, upper arm hangs steeply down (u_dir.y < -0.80),
+                //     and elbow bends cleanly at ~90 deg (80..105 deg)!
+                const float eye_pos[3] = {120.0f, 28.0f, 750.0f};
+                const float rh[3] = {1.0f, 0.0f, 0.0f};
+                const float bh[3] = {0.0f, 0.0f, 1.0f};
+                const float zero_shift[3] = {0.0f, 0.0f, 0.0f};
+                float sh_vr[3]{};
+                compute_hero_shoulder_anchor_vr(v_sh, eye_pos, rh, bh, zero_shift, 0.28f, false, sh_vr);
+                check(sh_vr[1] <= eye_pos[1] - 0.199f && sh_vr[1] >= eye_pos[1] - 0.241f &&
+                          sh_vr[2] >= eye_pos[2] + 0.119f && sh_vr[2] <= eye_pos[2] + 0.161f &&
+                          sh_vr[0] >= eye_pos[0] + 0.159f && sh_vr[0] <= eye_pos[0] + 0.231f,
+                      "v1.0.1 ergonomic shoulder anchor: lifts slouched 3P shoulder to anatomical height (-0.24..-0.20m) and keeps chin-on-chest clearance (0.12..0.16m)");
+
+                const float v_bones[48] = {
+                    1, 0, 0, 0.00f,   0, 1, 0, 2.00f,   0, 0, 1, 0.00f,
+                    1, 0, 0, 0.20f,   0, 1, 0, 1.68f,   0, 0, 1, 0.25f,
+                    1, 0, 0, 0.22f,   0, 1, 0, 1.40f,   0, 0, 1, 0.25f,
+                    1, 0, 0, 0.22f,   0, 1, 0, 1.14f,   0, 0, 1, 0.25f,
+                };
+                const uint8_t v_roles[4] = {
+                    kHeroBoneCollapse, kHeroBoneUpperArm, kHeroBoneForeArm, kHeroBoneHand
+                };
+                const float pole_ergo[3] = {0.18f, -0.94f, 0.30f};
+                float dst_bad[48]{}, dst_good[48]{};
+                HeroTwoBoneIkDebug dbg_bad{}, dbg_good{};
+                check(build_hero_two_bone_ik_arm_skinning_matrices(
+                          v_bones, 4u, v_roles, wd_no_align, v_sh, v_el, v_hd, sh_vr, pole_ergo, v_org, dst_bad, &dbg_bad) &&
+                      build_hero_two_bone_ik_arm_skinning_matrices(
+                          v_bones, 4u, v_roles, wd_aligned, v_sh, v_el, v_hd, sh_vr, pole_ergo, v_org, dst_good, &dbg_good),
+                      "v1.0.1 Vader 2-bone IK: builds both unaligned baseline and fist-aligned arm matrices");
+
+                const float ux = dbg_good.elbow_ik[0] - dbg_good.shoulder_eff[0];
+                const float uy = dbg_good.elbow_ik[1] - dbg_good.shoulder_eff[1];
+                const float uz = dbg_good.elbow_ik[2] - dbg_good.shoulder_eff[2];
+                const float ulen = std::sqrt(ux * ux + uy * uy + uz * uz);
+                const float fx = dbg_good.hand_new[0] - dbg_good.elbow_ik[0];
+                const float fy = dbg_good.hand_new[1] - dbg_good.elbow_ik[1];
+                const float fz = dbg_good.hand_new[2] - dbg_good.elbow_ik[2];
+                const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+                const float u_dir_y = uy / ulen;
+                const float f_dir_z = fz / flen;
+                const float cos_elbow = std::clamp(
+                    ((-ux * fx) + (-uy * fy) + (-uz * fz)) / (ulen * flen), -1.0f, 1.0f);
+                const float elbow_deg = std::acos(cos_elbow) * (180.0f / 3.14159265f);
+                check(dbg_bad.wrist_swing_deg > 70.0f &&
+                          dbg_good.wrist_swing_deg < 15.0f &&
+                          u_dir_y < -0.80f &&
+                          f_dir_z < -0.90f &&
+                          elbow_deg >= 80.0f && elbow_deg <= 105.0f &&
+                          near_f(dbg_good.scale_upper, 1.0f, 0.02f) &&
+                          near_f(dbg_good.scale_fore, 1.0f, 0.02f),
+                      "v1.0.1 Vader 90-deg saber arm biomechanics: drops wSwing from >70deg to <15deg, upper arm hangs down (u_y<-0.80), forearm horizontal forward at ~90deg");
+
+                // 5) Same-snapshot compose_rigid_delta_from_bases eliminates (R_w - I)*delta detachment
+                //    when Vader/Luke walks (+15cm) + swings 3P arm (+12cm, 35deg wrist roll) between
+                //    Render Frame N-1 (setupViews) and Sim/MultiTransform Frame N (Wep_Root)!
+                {
+                    float vr_rows_n1[9]{};
+                    float wd_n1[16]{};
+                    float tgt_n1[3]{};
+                    check(compute_third_person_weapon_mesh_delta(
+                              base_eye, d_saber, v_hd, 1.0f, wd_n1, tgt_n1, v_fist_basis, vr_rows_n1),
+                          "v1.0.1 same-snapshot sync: outputs target vr_hand_rows");
+
+                    // Frame N: Vader walks -0.15m in Z (forward), camera/hips move -0.15m in Z,
+                    // AND 3P animation swings hand (+0.08, +0.12, -0.15) with a 35-deg wrist roll around Y!
+                    const float walk_z = -0.15f;
+                    const float hips_n1[3] = {120.0f, 27.0f, 750.0f};
+                    const float hips_n[3]  = {120.0f, 27.0f, 750.0f + walk_z};
+                    float base_eye_n[16]{};
+                    std::memcpy(base_eye_n, base_eye, sizeof(base_eye_n));
+                    base_eye_n[14] += walk_z;
+
+                    const float hd_n[3] = {v_hd[0] + 0.08f, v_hd[1] + 0.12f, v_hd[2] + walk_z};
+                    const float el_n[3] = {v_el[0] + 0.08f, v_el[1] + 0.12f, v_el[2] + walk_z};
+                    const float cr = std::cos(0.61f), sr = std::sin(0.61f);  // 35 deg roll
+                    const float mid_n[3] = {hd_n[0], hd_n[1] - 0.08f, hd_n[2]};
+                    const float idx_n[3] = {hd_n[0] + 0.035f * cr, hd_n[1] - 0.08f, hd_n[2] + 0.035f * sr};
+                    const float pnk_n[3] = {hd_n[0] - 0.035f * cr, hd_n[1] - 0.08f, hd_n[2] - 0.035f * sr};
+                    // Wep_Root sits rigidly inside the Frame-N palm: +0.09m along palm (-Y), +0.04m along thumb (+cr, 0, +sr)
+                    const float wep_n[3] = {
+                        hd_n[0] + 0.04f * cr,
+                        hd_n[1] - 0.09f,
+                        hd_n[2] + 0.04f * sr,
+                    };
+
+                    float basis_n[9]{};
+                    check(compute_hero_hand_fist_basis(hd_n, el_n, idx_n, mid_n, pnk_n, nullptr, basis_n),
+                          "v1.0.1 same-snapshot sync: computes Frame-N fist basis");
+
+                    // Frame-N render ground truth (where the Hero's hand + fingers render on Frame N)
+                    float wd_n_true[16]{};
+                    float tgt_n_true[3]{};
+                    check(compute_third_person_weapon_mesh_delta(
+                              base_eye_n, d_saber, hd_n, 1.0f, wd_n_true, tgt_n_true, basis_n),
+                          "v1.0.1 same-snapshot sync: computes Frame-N ground-truth render delta");
+                    float wep_true[3]{};
+                    transform_frostbite_point3(wep_n, wd_n_true, wep_true);
+
+                    // Old stale path: apply Frame N-1 world_delta to Frame N Wep_Root -> huge detachment!
+                    float wep_stale[3]{};
+                    transform_frostbite_point3(wep_n, wd_n1, wep_stale);
+                    const float stale_err = std::sqrt(
+                        (wep_stale[0] - wep_true[0]) * (wep_stale[0] - wep_true[0]) +
+                        (wep_stale[1] - wep_true[1]) * (wep_stale[1] - wep_true[1]) +
+                        (wep_stale[2] - wep_true[2]) * (wep_stale[2] - wep_true[2]));
+
+                    // New same-snapshot path: Frame-N (hd_n, basis_n) -> (tgt_n1 + dHips, vr_rows_n1)
+                    const float dst_n_pred[3] = {
+                        tgt_n1[0] + (hips_n[0] - hips_n1[0]),
+                        tgt_n1[1] + (hips_n[1] - hips_n1[1]),
+                        tgt_n1[2] + (hips_n[2] - hips_n1[2]),
+                    };
+                    float wd_same_snap[16]{};
+                    check(compose_rigid_delta_from_bases(hd_n, basis_n, dst_n_pred, vr_rows_n1, wd_same_snap),
+                          "v1.0.1 same-snapshot sync: compose_rigid_delta_from_bases succeeds");
+                    float wep_synced[3]{};
+                    transform_frostbite_point3(wep_n, wd_same_snap, wep_synced);
+                    const float synced_err = std::sqrt(
+                        (wep_synced[0] - wep_true[0]) * (wep_synced[0] - wep_true[0]) +
+                        (wep_synced[1] - wep_true[1]) * (wep_synced[1] - wep_true[1]) +
+                        (wep_synced[2] - wep_true[2]) * (wep_synced[2] - wep_true[2]));
+
+                    // Reject degenerate / left-handed basis inputs
+                    const float bad_lh[9] = {-1, 0, 0,  0, 1, 0,  0, 0, 1};
+                    float wd_bad[16]{};
+                    check(stale_err > 0.20f &&
+                              synced_err < 0.001f &&
+                              !compose_rigid_delta_from_bases(hd_n, bad_lh, dst_n_pred, vr_rows_n1, wd_bad),
+                          "v1.0.1 same-snapshot sync: cuts Vader 117-deg walk+swing saber detachment from >20cm down to <1mm and rejects left-handed basis");
+                }
+
+                // 6) 90 Hz Render-Time Saber Catch-Up (Darth Vader AnimBoneOutput Sim-to-Render lag)
+                //    + Unconditional Main-Eye-View Masking for excluded Hero body meshes (Cape/Head/Hair)
+                {
+                    using swbf2vr::hooks::HeroSaberStampRecord;
+                    using swbf2vr::hooks::compute_hero_saber_catchup_delta;
+                    using swbf2vr::hooks::mask_hero_excluded_mesh_views;
+
+                    const uintptr_t kCharMrc = 0x1C740EBD0ull;
+                    const uintptr_t kSaberMrc = 0x1C7998100ull;
+                    const uintptr_t kBladeMrc = 0x1C7998500ull;
+                    const uintptr_t kLocalPp = 0x4DA4DB60ull;
+                    const uintptr_t kCatchupPp = 0x4DA4F000ull;
+                    const uintptr_t kEnemyPp = 0x4DA4EEEEull;
+
+                    // Sim Tick S-1 (t=1000ms): VR hand at (122.00, 28.00, 755.50), identity VR basis;
+                    // saber hilt sits rigidly at (+0.00, +0.02, -0.09) relative to hand, blade tip +0.80m up (+Y).
+                    const float hand_s1[3] = {122.00f, 28.00f, 755.50f};
+                    const float rows_s1[9] = {1, 0, 0,  0, 1, 0,  0, 0, 1};
+                    const float wep_s1[3]  = {122.00f, 28.02f, 755.41f};
+                    const float tip_s1[3]  = {122.00f, 28.82f, 755.41f};
+                    const float sph_s1[3]  = {122.00f, 28.42f, 755.41f};  // bounding sphere 40cm up the blade
+
+                    // Sim Tick S (t=1016ms): newer stamp pushed by Sim thread while Render still draws S-1!
+                    const float hand_s2[3] = {122.15f, 28.08f, 755.40f};
+                    const float wep_s2[3]  = {122.15f, 28.10f, 755.31f};
+
+                    // Render Frame N (t=1022ms): Player rapidly swung hand +25cm & rotated wrist 35 deg around Y!
+                    const float hand_n[3] = {122.25f, 28.15f, 755.30f};
+                    const float c35 = std::cos(0.610865f), s35 = std::sin(0.610865f);
+                    // Rotate right/back around Y by +35 deg: right'=(c,0,-s), up'=(0,1,0), back'=(s,0,c)
+                    const float rows_n[9] = {c35, 0.0f, -s35,  0.0f, 1.0f, 0.0f,  s35, 0.0f, c35};
+
+                    HeroSaberStampRecord ring[3]{};
+                    ring[0].valid = true;
+                    ring[0].tick_ms = 1000ull;
+                    std::memcpy(ring[0].wep_world_pos, wep_s1, sizeof(wep_s1));
+                    std::memcpy(ring[0].hand_dst_pos, hand_s1, sizeof(hand_s1));
+                    std::memcpy(ring[0].hand_vr_rows, rows_s1, sizeof(rows_s1));
+
+                    ring[1].valid = true;
+                    ring[1].tick_ms = 1016ull;
+                    std::memcpy(ring[1].wep_world_pos, wep_s2, sizeof(wep_s2));
+                    std::memcpy(ring[1].hand_dst_pos, hand_s2, sizeof(hand_s2));
+                    std::memcpy(ring[1].hand_vr_rows, rows_s1, sizeof(rows_s1));
+
+                    // a) Standing still (cur == S-1): exact Identity matrix (0mm shift)
+                    float cu_id[16]{};
+                    float err_id = 999.0f;
+                    check(compute_hero_saber_catchup_delta(
+                              ring, 3u, 1020ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 4u, true, wep_s1, sph_s1, hand_s1, rows_s1, cu_id, &err_id) &&
+                              err_id < 1e-4f &&
+                              near_f(cu_id[0], 1.0f, 1e-5f) && near_f(cu_id[5], 1.0f, 1e-5f) &&
+                              near_f(cu_id[10], 1.0f, 1e-5f) &&
+                              near_f(cu_id[12], 0.0f, 1e-5f) && near_f(cu_id[13], 0.0f, 1e-5f) &&
+                              near_f(cu_id[14], 0.0f, 1e-5f),
+                          "v1.0.1 saber catch-up: standing still yields exact Identity (0mm shift)");
+
+                    // b) Fast VR hand swing (+25cm, 35deg yaw) on 44-bone Frostbite 3 Hero weapon rig:
+                    //    ring selects S-1 over newer S-2 and snaps hilt+tip <1mm!
+                    float cu_move[16]{};
+                    float err_move = 999.0f;
+                    check(compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 44u, true, wep_s1, sph_s1, hand_n, rows_n, cu_move, &err_move) &&
+                              err_move < 1e-4f,
+                          "v1.0.1 saber catch-up: matches 44-bone Frostbite Hero weapon rig on Render-stale S-1 stamp even after newer Sim tick S-2 arrived");
+                    float wep_caught[3]{}, tip_caught[3]{};
+                    transform_frostbite_point3(wep_s1, cu_move, wep_caught);
+                    transform_frostbite_point3(tip_s1, cu_move, tip_caught);
+                    // Expected Frame-N hilt: hand_n + (0.00)*right_n + (0.02)*up_n + (-0.09)*back_n
+                    const float exp_wep[3] = {
+                        hand_n[0] - 0.09f * s35,
+                        hand_n[1] + 0.02f,
+                        hand_n[2] - 0.09f * c35,
+                    };
+                    const float exp_tip[3] = {exp_wep[0], exp_wep[1] + 0.80f, exp_wep[2]};
+                    check(near_f(wep_caught[0], exp_wep[0], 1e-3f) &&
+                              near_f(wep_caught[1], exp_wep[1], 1e-3f) &&
+                              near_f(wep_caught[2], exp_wep[2], 1e-3f) &&
+                              near_f(tip_caught[0], exp_tip[0], 1e-3f) &&
+                              near_f(tip_caught[1], exp_tip[1], 1e-3f) &&
+                              near_f(tip_caught[2], exp_tip[2], 1e-3f),
+                          "v1.0.1 saber catch-up: locks Vader hilt + 0.8m blade tip onto Render Frame N VR hand to <1mm");
+
+                    // c) Vader's Blueprint-rooted saber (ti_parent == blueprint_root, bone == -1) & blade child
+                    const uintptr_t kBpRootPp = 0x4DA4CCCCull;
+                    const float far_prop_cur[3] = {122.50f, 28.02f, 755.41f};  // 50cm away -> rejected even if sph overlaps!
+                    float cu_bp[16]{};
+                    float cu_blade[16]{};
+                    check(compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              kBpRootPp, -1, 44u, false, wep_s1, sph_s1, hand_n, rows_n, cu_bp) &&
+                          !compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              kBpRootPp, -1, 0u, false, far_prop_cur, sph_s1, hand_n, rows_n, cu_bp) &&
+                          compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kBladeMrc, kCharMrc, kLocalPp, kCatchupPp,
+                              kCatchupPp, -1, 0u, false, nullptr, sph_s1, hand_n, rows_n, cu_blade),
+                          "v1.0.1 saber catch-up: accepts Blueprint-rooted Vader saber (bone=-1, dCur<=8cm) & blade child while rejecting distant props");
+
+                    // d) Lightsaber Throw auto-release + strict safety rejections
+                    const float thrown_pos[3] = {122.00f, 28.02f, 753.80f};  // 1.61m thrown forward
+                    const float teleport_hand[3] = {125.00f, 28.00f, 755.50f};  // >1.20m jump
+                    float cu_rej[16]{};
+                    check(!compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 4u, true, thrown_pos, thrown_pos, hand_n, rows_n, cu_rej) &&
+                          !compute_hero_saber_catchup_delta(
+                              ring, 3u, 1250ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 4u, true, wep_s1, sph_s1, hand_n, rows_n, cu_rej) &&
+                          !compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, kCatchupPp,
+                              kEnemyPp, 184, 4u, true, wep_s1, sph_s1, hand_n, rows_n, cu_rej) &&
+                          !compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kCharMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 4u, true, wep_s1, sph_s1, hand_n, rows_n, cu_rej) &&
+                          !compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 248u, true, wep_s1, sph_s1, hand_n, rows_n, cu_rej) &&
+                          !compute_hero_saber_catchup_delta(
+                              ring, 3u, 1022ull, kSaberMrc, kCharMrc, kLocalPp, 0ull,
+                              0ull, -1, 4u, true, wep_s1, sph_s1, teleport_hand, rows_n, cu_rej),
+                          "v1.0.1 saber catch-up: auto-releases on Lightsaber Throw/stale stamps and rejects enemies/body/248-bone/teleports");
+
+                    // e) Unconditional Main-Eye-View masking for Hero cape/head/hair/helmet MeshInstances
+                    check(mask_hero_excluded_mesh_views(0x3Full, 0x3ull) == 0x3Cull &&
+                              mask_hero_excluded_mesh_views(0x3Eull, 0x3ull) == 0x3Cull &&
+                              mask_hero_excluded_mesh_views(0xFFFFFFFFFFFFFFFFull, 0x3ull) == 0xFFFFFFFFFFFFFFFCull &&
+                              mask_hero_excluded_mesh_views(0x3Cull, 0x3ull) == 0x3Cull &&
+                              mask_hero_excluded_mesh_views(0x3Full, 0x0ull) == 0x3Full,
+                          "v1.0.1 Hero cape/head view mask: clears Root0+Root1 (0x3F -> 0x3C) while preserving all 4 shadow cascades");
+
+                    // f) Smooth 90 Hz camera-velocity saber prediction + latest-seq arm-to-saber lock
+                    {
+                        // 1) Smooth 90 Hz camera-velocity extrapolation (replaces discrete 60 Hz Trajectory steps)
+                        const float base_tgt[3] = {50.90f, 28.20f, 671.60f};
+                        const float run_vel[3]  = {0.0f, 0.0f, -6.0f};  // 6 m/s forward sprint along -Z
+                        const float zero_vel[3] = {0.0f, 0.0f, 0.0f};
+                        const float huge_vel[3] = {0.0f, 0.0f, -20.0f};
+                        float pred_run[3]{}, pred_zero_el[3]{}, pred_still[3]{}, pred_cap[3]{};
+                        float sh_run = 0.0f, sh_zero_el = 0.0f, sh_still = 0.0f, sh_cap = 0.0f;
+                        // Compensates ONLY exact elapsed_s (clamped 0..15ms) with zero artificial fdt overshoot.
+                        swbf2vr::hooks::predict_hero_saber_hand_target(base_tgt, run_vel, 0.009f, 0.01111f, pred_run, &sh_run);
+                        swbf2vr::hooks::predict_hero_saber_hand_target(base_tgt, run_vel, 0.000f, 0.01111f, pred_zero_el, &sh_zero_el);
+                        swbf2vr::hooks::predict_hero_saber_hand_target(base_tgt, zero_vel, 0.009f, 0.01111f, pred_still, &sh_still);
+                        swbf2vr::hooks::predict_hero_saber_hand_target(base_tgt, huge_vel, 0.050f, 0.025f, pred_cap, &sh_cap);
+                        check(near_f(pred_run[2], base_tgt[2] - 0.054f, 1e-3f) &&
+                                  near_f(sh_run, 0.054f, 1e-3f) &&
+                                  near_f(pred_zero_el[2], base_tgt[2], 1e-6f) &&
+                                  near_f(sh_zero_el, 0.0f, 1e-6f) &&
+                                  near_f(pred_still[2], base_tgt[2], 1e-6f) &&
+                                  near_f(sh_still, 0.0f, 1e-6f) &&
+                                  sh_cap <= 0.3001f,
+                              "v1.0.1 smooth saber predictor: compensates only exact elapsed_s (zero overshoot at el=0, zero at standstill, capped <=30cm)");
+
+                        // 2) Latest-seq arm-to-saber lock (0% miss rate even during fast running+swinging >12cm)
+                        const float orig_a1[3] = {50.91f, 27.58f, 672.25f};
+                        const float orig_a2[3] = {50.92f, 27.68f, 672.27f};
+                        const float orig_fast_swing[3] = {51.10f, 27.80f, 672.27f};  // 21cm swing offset -> still locks!
+                        const float dst_a1[3]  = {50.97f, 28.07f, 671.70f};
+                        const float dst_a2[3]  = {50.97f, 28.10f, 671.63f};
+                        const float dst_a2_newer[3] = {50.95f, 28.14f, 671.61f};
+                        const float frame_n_tgt[3]  = {50.90f, 28.22f, 671.67f};
+                        const float far_teleport[3] = {55.00f, 28.22f, 671.67f};
+
+                        HeroSaberStampRecord aring[3]{};
+                        aring[0].valid = true;
+                        aring[0].has_orig_hand_pos = true;
+                        aring[0].tick_ms = 2000ull;
+                        aring[0].seq = 10ull;
+                        std::memcpy(aring[0].orig_hand_pos, orig_a1, sizeof(orig_a1));
+                        std::memcpy(aring[0].hand_dst_pos, dst_a1, sizeof(dst_a1));
+                        std::memcpy(aring[0].hand_vr_rows, rows_s1, sizeof(rows_s1));
+
+                        aring[1].valid = true;
+                        aring[1].has_orig_hand_pos = true;
+                        aring[1].tick_ms = 2011ull;
+                        aring[1].seq = 11ull;
+                        std::memcpy(aring[1].orig_hand_pos, orig_a2, sizeof(orig_a2));
+                        std::memcpy(aring[1].hand_dst_pos, dst_a2, sizeof(dst_a2));
+                        std::memcpy(aring[1].hand_vr_rows, rows_s1, sizeof(rows_s1));
+
+                        float out_p[3]{}, out_r[9]{};
+                        float perr = 999.0f, pshift = 0.0f;
+                        check(match_hero_arm_to_saber_stamp(
+                                  aring, 3u, 2020ull, orig_fast_swing, frame_n_tgt, out_p, out_r, &perr, &pshift) &&
+                                  near_f(out_p[0], dst_a2[0], 1e-5f) &&
+                                  near_f(out_p[1], dst_a2[1], 1e-5f) &&
+                                  near_f(out_p[2], dst_a2[2], 1e-5f),
+                              "v1.0.1 arm-to-saber lock: picks latest seq=11 stamp with 0% miss even during >12cm fast sprint+swing");
+
+                        aring[2] = aring[1];
+                        aring[2].seq = 12ull;
+                        std::memcpy(aring[2].hand_dst_pos, dst_a2_newer, sizeof(dst_a2_newer));
+                        std::memcpy(aring[2].hand_vr_rows, rows_n, sizeof(rows_n));
+                        check(match_hero_arm_to_saber_stamp(
+                                  aring, 3u, 2020ull, orig_a2, frame_n_tgt, out_p, out_r, &perr, &pshift) &&
+                                  near_f(out_p[0], dst_a2_newer[0], 1e-5f) &&
+                                  near_f(out_r[0], rows_n[0], 1e-5f),
+                              "v1.0.1 arm-to-saber lock: monotonic seq=12 always tracks newest Wep_Root stamp");
+
+                        // Rejects stale (>150ms), respawn teleports (>45cm), missing orig_hand, or seq==0
+                        HeroSaberStampRecord no_orig = aring[1];
+                        no_orig.has_orig_hand_pos = false;
+                        HeroSaberStampRecord no_seq = aring[1];
+                        no_seq.seq = 0ull;
+                        check(!match_hero_arm_to_saber_stamp(aring, 3u, 2250ull, orig_a2, frame_n_tgt, out_p, out_r) &&
+                                  !match_hero_arm_to_saber_stamp(aring, 3u, 2020ull, orig_a2, far_teleport, out_p, out_r) &&
+                                  !match_hero_arm_to_saber_stamp(&no_orig, 1u, 2020ull, orig_a2, frame_n_tgt, out_p, out_r) &&
+                                  !match_hero_arm_to_saber_stamp(&no_seq, 1u, 2020ull, orig_a2, frame_n_tgt, out_p, out_r),
+                              "v1.0.1 arm-to-saber lock: rejects stale stamps, >45cm teleports, missing orig_hand, and seq==0");
+
+                        // 3) QPC freshness gate (<18ms) blocks 30 Hz multi-frame arm freezing / triple-ghosting
+                        //    while accepting fresh 90 Hz ClientLevel::updatePostFrame stamps (~2ms old)
+                        const int64_t kQpcHz = 10000000ll;  // 10 MHz
+                        HeroSaberStampRecord fresh_90 = aring[2];
+                        fresh_90.stamp_qpc = 100000000ll;
+                        fresh_90.from_90hz_pump = true;
+                        const int64_t qpc_2ms_later  = fresh_90.stamp_qpc + 20000ll;   // 2.0 ms -> accept
+                        const int64_t qpc_25ms_later = fresh_90.stamp_qpc + 250000ll;  // 25.0 ms (30 Hz frame 3) -> reject!
+                        check(match_hero_arm_to_saber_stamp(&fresh_90, 1u, 2020ull, orig_a2, frame_n_tgt,
+                                                            out_p, out_r, &perr, &pshift, qpc_2ms_later, kQpcHz) &&
+                                  !match_hero_arm_to_saber_stamp(&fresh_90, 1u, 2020ull, orig_a2, frame_n_tgt,
+                                                                 out_p, out_r, &perr, &pshift, qpc_25ms_later, kQpcHz),
+                              "v1.0.1 QPC freshness gate: accepts 2ms 90Hz PostFrame stamp and rejects 25ms stale 30Hz stamp");
+
+                        // 4) Pure 90 Hz TransformQueryEntity pump safety gate
+                        using swbf2vr::hooks::should_pump_hero_wep_tqe;
+                        const uintptr_t kSelf = 0x1BB401030ull;
+                        const uintptr_t kVtbl = 0x142E09470ull;
+                        const uintptr_t kData = 0x1BB402000ull;
+                        const uintptr_t kBq   = 0x1BB403000ull;
+                        const uintptr_t kAnim = 0x1BB40F5F0ull;
+                        check(should_pump_hero_wep_tqe(true, true, true, true,
+                                                       kSelf, kVtbl, kVtbl, 0x40u, kData, kBq,
+                                                       kAnim, kAnim, 5050ull, 5000ull) &&
+                                  !should_pump_hero_wep_tqe(false, true, true, true,
+                                                            kSelf, kVtbl, kVtbl, 0x40u, kData, kBq,
+                                                            kAnim, kAnim, 5050ull, 5000ull) &&
+                                  !should_pump_hero_wep_tqe(true, true, false, true,
+                                                            kSelf, kVtbl, kVtbl, 0x40u, kData, kBq,
+                                                            kAnim, kAnim, 5050ull, 5000ull) &&
+                                  !should_pump_hero_wep_tqe(true, true, true, true,
+                                                            kSelf, kVtbl, kVtbl + 8u, 0x40u, kData, kBq,
+                                                            kAnim, kAnim, 5050ull, 5000ull) &&
+                                  !should_pump_hero_wep_tqe(true, true, true, true,
+                                                            kSelf, kVtbl, kVtbl, 0u, kData, kBq,
+                                                            kAnim, kAnim, 5050ull, 5000ull) &&
+                                  !should_pump_hero_wep_tqe(true, true, true, true,
+                                                            kSelf, kVtbl, kVtbl, 0x40u, kData, kBq,
+                                                            kAnim, kAnim + 0x100u, 5050ull, 5000ull) &&
+                                  !should_pump_hero_wep_tqe(true, true, true, true,
+                                                            kSelf, kVtbl, kVtbl, 0x40u, kData, kBq,
+                                                            kAnim, kAnim, 5350ull, 5000ull),
+                              "v1.0.1 90Hz TransformQueryEntity pump gate: allows active live Hero entity and rejects stale/disabled/wrong-vtbl/wrong-Hero/non-VR");
+
+                        // 5) 90 Hz EmitterMesh (hilt) + EmitterGraph/GpuEmitter (blade/glow) saber catch-up
+                        {
+                            using swbf2vr::hooks::compute_hero_emitter_saber_catchup_transform;
+                            // Sim Tick T_k (seq=20, t=3000ms): Darth Vader hand at (122.11, 28.04, 755.73),
+                            // EmitterMesh hilt at +0.01m (-Z) and Emitter[A90] blade shroud at +0.06m (-X).
+                            const float h_k0[3] = {122.17f, 28.04f, 755.73f};  // Prior tick T_{k-1} (+6cm behind along +X)
+                            const float h_k1[3] = {122.11f, 28.04f, 755.73f};  // Active tick T_k (Vader moving -X)
+                            const float h_k2[3] = {121.95f, 28.04f, 755.73f};  // Brand-new Sim tick T_{k+1} (-16cm ahead)
+                            const float h_live[3] = {121.93f, 28.09f, 755.65f};  // Render Frame N live 90Hz VR hand (+18cm + swing)
+
+                            HeroSaberStampRecord ering[3]{};
+                            ering[0].valid = true;
+                            ering[0].tick_ms = 2967ull;
+                            ering[0].seq = 19ull;
+                            std::memcpy(ering[0].wep_world_pos, h_k0, sizeof(h_k0));
+                            std::memcpy(ering[0].hand_dst_pos, h_k0, sizeof(h_k0));
+                            std::memcpy(ering[0].hand_vr_rows, rows_s1, sizeof(rows_s1));
+
+                            ering[1].valid = true;
+                            ering[1].tick_ms = 3000ull;
+                            ering[1].seq = 20ull;
+                            std::memcpy(ering[1].wep_world_pos, h_k1, sizeof(h_k1));
+                            std::memcpy(ering[1].hand_dst_pos, h_k1, sizeof(h_k1));
+                            std::memcpy(ering[1].hand_vr_rows, rows_s1, sizeof(rows_s1));
+
+                            // EmitterMesh hilt at T_k: 1cm from Wep_Root, .w lanes = 0.0f
+                            const float hilt_orig[16] = {
+                                1.0f, 0.0f, 0.0f, 0.0f,
+                                0.0f, 1.0f, 0.0f, 0.0f,
+                                0.0f, 0.0f, 1.0f, 0.0f,
+                                122.11f, 28.03f, 755.72f, 0.0f,
+                            };
+                            // Emitter[A90] glowing red blade at T_k: 6cm forward (+X -> right near T_{k-1}!)
+                            // Note: blade_orig is 0.00m from T_{k-1} (seq=19) and 0.06m from T_k (seq=20)!
+                            const float blade_orig[16] = {
+                                1.0f, 0.0f, 0.0f, 0.0f,
+                                0.0f, 1.0f, 0.0f, 0.0f,
+                                0.0f, 0.0f, 1.0f, 0.0f,
+                                122.17f, 28.04f, 755.73f, 0.0f,
+                            };
+
+                            // a) Standing still (cur == T_k): exact Identity, preserves .w lanes = 0.0f
+                            float out_still[16]{};
+                            uint64_t mseq = 0ull, mseq_b = 0ull;
+                            float merr = 999.0f, msh = 0.0f, malpha = 0.0f;
+                            check(compute_hero_emitter_saber_catchup_transform(
+                                      ering, 2u, 3011ull, hilt_orig, 0.15f, 0.035f, 0ull,
+                                      h_k1, rows_s1, out_still, &mseq, &merr, &msh,
+                                      nullptr, 0ull, 0.0f, &mseq_b, &malpha) &&
+                                      ((mseq == 20ull && mseq_b == 0ull) || (mseq == 19ull && mseq_b == 20ull && malpha > 0.99f)) &&
+                                      merr < 0.02f && msh < 1e-5f &&
+                                      near_f(out_still[12], hilt_orig[12], 1e-5f) &&
+                                      near_f(out_still[13], hilt_orig[13], 1e-5f) &&
+                                      near_f(out_still[14], hilt_orig[14], 1e-5f) &&
+                                      near_f(out_still[15], 0.0f, 1e-6f),
+                                  "v1.0.1 emitter catch-up: standing still yields 0.00mm shift and preserves +0x5C=0.0");
+
+                            // b) Running + 35deg wrist swing: EmitterMesh catches up to h_live, AND Emitter[A90]
+                            //    (both via companion preferred_seq/seq_b/alpha AND standalone tight_lock=0) picks seq=20
+                            //    (NOT stale seq=19 even though blade_orig sits on top of seq=19!) and preserves exact 6cm shroud offset!
+                            float hilt_live[16]{}, blade_live_pref[16]{}, blade_live_solo[16]{};
+                            uint64_t seq_h = 0ull, seq_hb = 0ull, seq_bp = 0ull, seq_bs = 0ull;
+                            float alpha_h = 0.0f;
+                            check(compute_hero_emitter_saber_catchup_transform(
+                                      ering, 2u, 3022ull, hilt_orig, 0.15f, 0.035f, 0ull,
+                                      h_live, rows_n, hilt_live, &seq_h, nullptr, nullptr,
+                                      nullptr, 0ull, 0.0f, &seq_hb, &alpha_h) &&
+                                      ((seq_h == 20ull) || (seq_hb == 20ull && alpha_h > 0.99f)) &&
+                                  compute_hero_emitter_saber_catchup_transform(
+                                      ering, 2u, 3022ull, blade_orig, 0.20f, 0.0f, seq_h,
+                                      h_live, rows_n, blade_live_pref, &seq_bp, nullptr, nullptr,
+                                      nullptr, seq_hb, alpha_h) &&
+                                  compute_hero_emitter_saber_catchup_transform(
+                                      ering, 2u, 3022ull, blade_orig, 0.20f, 0.0f, 0ull,
+                                      h_live, rows_n, blade_live_solo, &seq_bs) &&
+                                      seq_bs == 20ull,
+                                  "v1.0.1 emitter catch-up: locks both EmitterMesh hilt & Emitter[A90] blade onto seq=20 (ignoring stale closer seq=19)");
+
+                            // Expected blade position in Frame N: h_live + (+0.06, 0, 0) * rows_n = h_live + 0.06*(c35, 0, -s35)
+                            const float exp_blade[3] = {
+                                h_live[0] + 0.06f * c35,
+                                h_live[1],
+                                h_live[2] - 0.06f * s35,
+                            };
+                            check(near_f(blade_live_pref[12], exp_blade[0], 1e-4f) &&
+                                      near_f(blade_live_pref[13], exp_blade[1], 1e-4f) &&
+                                      near_f(blade_live_pref[14], exp_blade[2], 1e-4f) &&
+                                      near_f(blade_live_solo[12], exp_blade[0], 1e-4f) &&
+                                      near_f(blade_live_solo[13], exp_blade[1], 1e-4f) &&
+                                      near_f(blade_live_solo[14], exp_blade[2], 1e-4f),
+                                  "v1.0.1 emitter catch-up: preserves exact 6cm hilt-to-blade emitter shroud offset through +18cm sprint + 35deg swing (<0.1mm)");
+
+                            // c) Rare 1ms Sim race (seq=21 already entered ring while Emitter still holds seq=20):
+                            //    Segment projection lands at alpha=0 on [20, 21] (or alpha=1 on [19, 20]), both giving exact h_live!
+                            ering[2].valid = true;
+                            ering[2].tick_ms = 3033ull;
+                            ering[2].seq = 21ull;
+                            std::memcpy(ering[2].wep_world_pos, h_k2, sizeof(h_k2));
+                            std::memcpy(ering[2].hand_dst_pos, h_k2, sizeof(h_k2));
+                            std::memcpy(ering[2].hand_vr_rows, rows_s1, sizeof(rows_s1));
+                            uint64_t seq_race_h = 0ull, seq_race_hb = 0ull, seq_race_b = 0ull;
+                            float alpha_race = 0.0f;
+                            check(compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3034ull, hilt_orig, 0.15f, 0.035f, 0ull,
+                                      h_live, rows_n, hilt_live, &seq_race_h, nullptr, nullptr,
+                                      nullptr, 0ull, 0.0f, &seq_race_hb, &alpha_race) &&
+                                  compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3034ull, blade_orig, 0.20f, 0.0f, seq_race_h,
+                                      h_live, rows_n, blade_live_pref, &seq_race_b, nullptr, nullptr,
+                                      nullptr, seq_race_hb, alpha_race) &&
+                                      near_f(blade_live_pref[12], exp_blade[0], 1e-4f) &&
+                                      near_f(blade_live_pref[13], exp_blade[1], 1e-4f) &&
+                                      near_f(blade_live_pref[14], exp_blade[2], 1e-4f),
+                                  "v1.0.1 emitter catch-up: handles Sim-ahead race (seq=21 in ring while emitters still at seq=20)");
+
+                            // d) Auto-release on Lightsaber Throw (>0.15m/0.20m), stale (>85ms), teleport (>0.55m), and degenerate basis
+                            float thrown_tf[16]{};
+                            std::memcpy(thrown_tf, hilt_orig, sizeof(thrown_tf));
+                            thrown_tf[14] -= 1.20f;  // Thrown 1.2m forward
+                            float zero_tf[16]{};
+                            const float tele_hand[3] = {122.75f, 28.04f, 755.73f};  // 0.64m > 0.55m clamp
+                            float out_rej[16]{};
+                            check(!compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3022ull, thrown_tf, 0.15f, 0.035f, 0ull, h_live, rows_n, out_rej) &&
+                                  !compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3125ull, hilt_orig, 0.15f, 0.035f, 0ull, h_live, rows_n, out_rej) &&
+                                  !compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3022ull, hilt_orig, 0.15f, 0.035f, 0ull, tele_hand, rows_n, out_rej) &&
+                                  !compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3022ull, zero_tf, 0.15f, 0.035f, 0ull, h_live, rows_n, out_rej),
+                                  "v1.0.1 emitter catch-up: auto-releases on Lightsaber Throw, >85ms stale stamps, >0.55m teleports, and zero basis");
+
+                            // e) Continuous 6DOF segment interpolation along [seq=20, seq=21] (eliminates 30Hz sawtooth vibration!):
+                            //    When Frostbite interpolates EmitterMesh 37.5% from seq=20 (122.11) to seq=21 (121.95) -> 122.05,
+                            //    segment projection recovers alpha=0.375 (err=0.0mm) and maps hilt+blade to exact h_live (<0.1mm)!
+                            float hilt_interp[16]{};
+                            std::memcpy(hilt_interp, hilt_orig, sizeof(hilt_interp));
+                            hilt_interp[12] = 122.05f;  // Exact lerp(122.11, 121.95, 0.375)
+                            hilt_interp[13] = 28.04f;
+                            hilt_interp[14] = 755.73f;
+                            float blade_interp[16]{};
+                            std::memcpy(blade_interp, blade_orig, sizeof(blade_interp));
+                            blade_interp[12] = 122.05f + 0.06f;  // Blade 6cm offset from interpolated hilt
+                            uint64_t seq_i_a = 0ull, seq_i_b = 0ull;
+                            float err_i = 999.0f, alpha_i = 0.0f;
+                            check(compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3034ull, hilt_interp, 0.15f, 0.035f, 0ull,
+                                      h_live, rows_n, hilt_live, &seq_i_a, &err_i, nullptr,
+                                      nullptr, 0ull, 0.0f, &seq_i_b, &alpha_i) &&
+                                      seq_i_a == 20ull && seq_i_b == 21ull &&
+                                      near_f(alpha_i, 0.375f, 1e-3f) && err_i < 1e-4f &&
+                                      near_f(hilt_live[12], h_live[0], 1e-4f) &&
+                                      near_f(hilt_live[13], h_live[1], 1e-4f) &&
+                                      near_f(hilt_live[14], h_live[2], 1e-4f) &&
+                                  compute_hero_emitter_saber_catchup_transform(
+                                      ering, 3u, 3034ull, blade_interp, 0.20f, 0.0f, seq_i_a,
+                                      h_live, rows_n, blade_live_pref, nullptr, nullptr, nullptr,
+                                      nullptr, seq_i_b, alpha_i) &&
+                                      near_f(blade_live_pref[12], exp_blade[0], 1e-4f) &&
+                                      near_f(blade_live_pref[13], exp_blade[1], 1e-4f) &&
+                                      near_f(blade_live_pref[14], exp_blade[2], 1e-4f),
+                                  "v1.0.1 emitter catch-up: segment interpolation eliminates 30Hz sawtooth on both hilt & blade (<0.1mm)");
+
+                            // f) Pure in-place wrist rotation interpolation (0mm translation, 35deg rotation along [20, 21]):
+                            //    With learned local_rot=I, recovers alpha=0.50 from slerp(rows_s1, rows_n, 0.50) and locks to rows_n!
+                            HeroSaberStampRecord rring[2]{};
+                            rring[0].valid = true; rring[0].has_wep_rows = true; rring[0].tick_ms = 3000ull; rring[0].seq = 20ull;
+                            std::memcpy(rring[0].wep_world_pos, h_k1, sizeof(h_k1));
+                            std::memcpy(rring[0].hand_dst_pos, h_k1, sizeof(h_k1));
+                            std::memcpy(rring[0].wep_rows, rows_s1, sizeof(rows_s1));
+                            std::memcpy(rring[0].hand_vr_rows, rows_s1, sizeof(rows_s1));
+                            rring[1].valid = true; rring[1].has_wep_rows = true; rring[1].tick_ms = 3033ull; rring[1].seq = 21ull;
+                            std::memcpy(rring[1].wep_world_pos, h_k1, sizeof(h_k1));
+                            std::memcpy(rring[1].hand_dst_pos, h_k1, sizeof(h_k1));
+                            std::memcpy(rring[1].wep_rows, rows_n, sizeof(rows_n));
+                            std::memcpy(rring[1].hand_vr_rows, rows_n, sizeof(rows_n));
+                            const float ang_mid = 0.5f * 0.61086524f;
+                            const float cm = std::cos(ang_mid), sm = std::sin(ang_mid);
+                            const float hilt_rot_mid[16] = {
+                                cm, 0.0f, -sm, 0.0f,
+                                0.0f, 1.0f, 0.0f, 0.0f,
+                                sm, 0.0f, cm, 0.0f,
+                                h_k1[0], h_k1[1], h_k1[2], 0.0f,
+                            };
+                            const float id_rot[9] = {1,0,0, 0,1,0, 0,0,1};
+                            uint64_t rseq_a = 0ull, rseq_b = 0ull;
+                            float ralpha = 0.0f;
+                            float out_rot[16]{};
+                            check(compute_hero_emitter_saber_catchup_transform(
+                                      rring, 2u, 3045ull, hilt_rot_mid, 0.15f, 0.035f, 0ull,
+                                      h_k1, rows_n, out_rot, &rseq_a, nullptr, nullptr,
+                                      nullptr, 0ull, 0.0f, &rseq_b, &ralpha, id_rot) &&
+                                      rseq_a == 20ull && rseq_b == 21ull && near_f(ralpha, 0.50f, 1e-2f) &&
+                                      near_f(out_rot[0], c35, 1e-3f) && near_f(out_rot[2], -s35, 1e-3f),
+                                  "v1.0.1 emitter catch-up: pure in-place wrist rotation recovers alpha=0.50 via quaternion projection");
+
+                            // g) Calibrated EmitterGraph local shroud offset (+0.06m in Wep_Root local frame):
+                            //    During a slow walk + 1-tick Sim skew (preferred_seq=0), matches seq=20 to <0.1mm
+                            //    while rejecting both seq=19 and seq=21.
+                            HeroSaberStampRecord cring[3]{};
+                            const float slow_k0[3] = {122.16f, 28.04f, 755.73f};  // T_{k-1} (+5cm behind)
+                            const float slow_k1[3] = {122.11f, 28.04f, 755.73f};  // T_k
+                            const float slow_k2[3] = {122.06f, 28.04f, 755.73f};  // T_{k+1} (-5cm ahead)
+                            for (int ci = 0; ci < 3; ++ci) {
+                                cring[ci].valid = true;
+                                cring[ci].has_wep_rows = true;
+                                std::memcpy(cring[ci].wep_rows, rows_s1, sizeof(rows_s1));
+                                std::memcpy(cring[ci].hand_vr_rows, rows_s1, sizeof(rows_s1));
+                            }
+                            cring[0].tick_ms = 2967ull; cring[0].seq = 19ull;
+                            std::memcpy(cring[0].wep_world_pos, slow_k0, sizeof(slow_k0));
+                            std::memcpy(cring[0].hand_dst_pos, slow_k0, sizeof(slow_k0));
+                            cring[1].tick_ms = 3000ull; cring[1].seq = 20ull;
+                            std::memcpy(cring[1].wep_world_pos, slow_k1, sizeof(slow_k1));
+                            std::memcpy(cring[1].hand_dst_pos, slow_k1, sizeof(slow_k1));
+                            cring[2].tick_ms = 3033ull; cring[2].seq = 21ull;
+                            std::memcpy(cring[2].wep_world_pos, slow_k2, sizeof(slow_k2));
+                            std::memcpy(cring[2].hand_dst_pos, slow_k2, sizeof(slow_k2));
+                            const float local_shroud_off[3] = {0.06f, 0.0f, 0.0f};
+                            uint64_t seq_cal = 0ull, seq_cal_b = 0ull;
+                            float err_cal = 999.0f, alpha_cal = 0.0f;
+                            check(compute_hero_emitter_saber_catchup_transform(
+                                      cring, 3u, 3034ull, blade_orig, 0.045f, 0.035f, 0ull,
+                                      h_live, rows_n, blade_live_solo, &seq_cal, &err_cal, nullptr,
+                                      local_shroud_off, 0ull, 0.0f, &seq_cal_b, &alpha_cal) &&
+                                      err_cal < 1e-4f &&
+                                      near_f(blade_live_solo[12], exp_blade[0], 1e-4f) &&
+                                      near_f(blade_live_solo[13], exp_blade[1], 1e-4f) &&
+                                      near_f(blade_live_solo[14], exp_blade[2], 1e-4f),
+                                  "v1.0.1 emitter catch-up: calibrated local shroud offset locks EmitterGraph to seq=20 (<0.1mm) during slow walk + Sim skew");
+                        }
+
+                        // 6) Startup MinHook TrampolineHoleGuard & cached rare-byte AOB scanner
+                        {
+                            using namespace swbf2vr::mem;
+                            const ModuleInfo self_mod = get_main_module_info();
+                            TrampolineHoleGuard holes;
+                            const size_t n_res = holes.reserve_near(self_mod.base, 2u, 0x20000000ull);
+                            check(n_res >= 1u && holes.address(0) != 0u,
+                                  "v1.0.1 TrampolineHoleGuard: reserves >=1 64KB hole within +-512MB of module");
+                            const uintptr_t h0 = holes.address(0);
+                            const uintptr_t dist0 = (h0 >= self_mod.base) ? (h0 - self_mod.base) : (self_mod.base - h0);
+                            MEMORY_BASIC_INFORMATION mbi_res{};
+                            check(dist0 <= 0x20000000ull &&
+                                      VirtualQuery(reinterpret_cast<LPCVOID>(h0), &mbi_res, sizeof(mbi_res)) != 0 &&
+                                      mbi_res.State == MEM_RESERVE,
+                                  "v1.0.1 TrampolineHoleGuard: reserved hole sits inside +-512MB and is MEM_RESERVE");
+                            holes.release_all();
+                            MEMORY_BASIC_INFORMATION mbi_free{};
+                            check(holes.count() == 0u &&
+                                      VirtualQuery(reinterpret_cast<LPCVOID>(h0), &mbi_free, sizeof(mbi_free)) != 0 &&
+                                      mbi_free.State == MEM_FREE,
+                                  "v1.0.1 TrampolineHoleGuard: release_all cleanly returns hole to MEM_FREE for MinHook");
+
+                            // Rare-byte anchor selection matches both uncommon-byte and all-common-byte x64 patterns
+                            const uint8_t code_buf[] = {
+                                0x48, 0x8B, 0xC4, 0x55, 0x48, 0x89, 0x5C, 0x24,
+                                0x08, 0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44,
+                                0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57,
+                            };
+                            const auto hit_rare = aob_scan(code_buf, sizeof(code_buf), "48 89 5C 24 08 48 8B 05 ?? ?? ?? ??");
+                            const auto hit_common = aob_scan(code_buf, sizeof(code_buf), "48 8B C4 55 56 57");
+                            check(hit_rare.has_value() && *hit_rare == 4u &&
+                                      hit_common.has_value() && *hit_common == 16u,
+                                  "v1.0.1 AOB rare-byte anchor: matches both rare-byte and all-common-byte patterns accurately");
+
+                            // SectionScanCacheScope matches non-cached section scan cleanly and releases on scope exit
+                            {
+                                SectionScanCacheScope cache_scope;
+                                const auto s_hit = aob_scan_section(".text", "48 8B");
+                                check(s_hit.has_value() && *s_hit >= self_mod.base,
+                                      "v1.0.1 SectionScanCacheScope: cached .text scan returns valid module VA");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_v101_pre_release_audit_fixes() {
+    using namespace swbf2vr::math;
+    using namespace swbf2vr::xr;
+    using namespace swbf2vr::hooks;
+
+    // 1. P1-1: weapon_delta_for preserves left_handed & grip_offset in Head-Aim (no early return drop)
+    {
+        WeaponHandPose wp{};
+        wp.valid = false;
+        wp.is_hand_aim = false;
+        wp.left_handed = true;
+        wp.grip_offset = {0.04f, -0.02f, 0.07f};
+        const FirstPersonWeaponDelta d = weapon_delta_for(wp);
+        check(!d.apply_hand_6dof && d.left_handed &&
+                  near_f(d.grip_offset.x, 0.04f, 1e-5f) &&
+                  near_f(d.grip_offset.y, -0.02f, 1e-5f) &&
+                  near_f(d.grip_offset.z, 0.07f, 1e-5f),
+              "Audit P1-1: weapon_delta_for preserves left_handed and grip_offset in Head-Aim");
+    }
+
+    // 2. P1-1: StickDpadProcessor routes Menu + Right Stick cleanly on non-thumbrest left-handed swap (KRVR PSVR2)
+    {
+        StickDpadProcessor sd;
+        ControllerState st{};
+        st.active = true;
+        st.thumbrest_supported = false;
+        st.menu = true;
+        st.look_y = 0.0f;
+        st.move_x = 0.85f;  // Walking with left stick while tapping Menu
+        sd.process(st, true, true);
+        st.look_y = -0.90f;  // Flick right stick down while holding Menu
+        const uint16_t pressed = sd.process(st, true, true);
+        check(pressed == XINPUT_GAMEPAD_DPAD_DOWN && st.dpad == XINPUT_GAMEPAD_DPAD_DOWN &&
+                  near_f(st.look_y, 0.0f, 1e-5f) && near_f(st.move_x, 0.85f, 1e-5f),
+              "Audit P1-1: StickDpadProcessor uses Menu + Right Stick on swapped non-thumbrest controllers");
+
+        // On thumbrest-capable controllers (Quest/Index), right thumbrest + left stick still works when swapped
+        sd.reset();
+        ControllerState st2{};
+        st2.active = true;
+        st2.thumbrest_supported = true;
+        st2.thumbrest[1] = true;
+        sd.process(st2, true, true);
+        st2.move_y = 0.90f;
+        const uint16_t pressed2 = sd.process(st2, true, true);
+        check(pressed2 == XINPUT_GAMEPAD_DPAD_UP && st2.dpad == XINPUT_GAMEPAD_DPAD_UP &&
+                  near_f(st2.move_y, 0.0f, 1e-5f),
+              "Audit P1-1: StickDpadProcessor preserves Right Thumbrest + Left Stick when thumbrest is supported");
+    }
+
+    // 3. P1-4: Yoda compact arm dimensions (0.08m forearm/upper arm) pass fist-basis & shoulder scaling cleanly
+    {
+        const float elbow[3]  = {0.0f, 0.40f, 0.0f};
+        const float hand[3]   = {0.0f, 0.40f, -0.085f};
+        const float index[3]  = {-0.015f, 0.415f, -0.115f};
+        const float middle[3] = {0.000f, 0.410f, -0.120f};
+        const float pinky[3]  = {0.018f, 0.398f, -0.112f};
+        const float thumb[3]  = {-0.020f, 0.425f, -0.100f};
+        float basis[9]{};
+        check(compute_hero_hand_fist_basis(hand, elbow, index, middle, pinky, thumb, basis),
+              "Audit P1-4: compute_hero_hand_fist_basis supports Yoda-scale 8.5cm forearm");
+
+        const float sh_orig[3] = {0.10f, 0.48f, 0.08f};
+        const float eye_w[3]   = {0.00f, 0.56f, 0.00f};
+        const float right_h[3] = {1.0f, 0.0f, 0.0f};
+        const float back_h[3]  = {0.0f, 0.0f, 1.0f};
+        const float hshift[3]  = {0.0f, 0.0f, 0.0f};
+        float sh_vr[3]{};
+        compute_hero_shoulder_anchor_vr(sh_orig, eye_w, right_h, back_h, hshift, 0.10f, false, sh_vr);
+        check(sh_vr[0] > 0.05f && sh_vr[0] < 0.10f && (eye_w[1] - sh_vr[1]) < 0.10f,
+              "Audit P1-4: compute_hero_shoulder_anchor_vr scales down cleanly to 0.35x for Yoda");
+    }
+
+    // 4. P1-3: Darth Maul double-bladed saber EmitterGraph offset (0.30m along hilt axis) catches up to <0.1mm
+    {
+        HeroSaberStampRecord ring[2]{};
+        const float vr_rows[9] = {1,0,0, 0,1,0, 0,0,1};
+        const float wep_rows[9] = {1,0,0, 0,1,0, 0,0,1};
+        ring[0].valid = true; ring[0].tick_ms = 1000; ring[0].seq = 10; ring[0].has_wep_rows = true;
+        ring[0].wep_world_pos[0] = 1.0f; ring[0].wep_world_pos[1] = 1.2f; ring[0].wep_world_pos[2] = 2.0f;
+        ring[0].hand_dst_pos[0]  = 1.0f; ring[0].hand_dst_pos[1]  = 1.2f; ring[0].hand_dst_pos[2]  = 2.0f;
+        std::memcpy(ring[0].hand_vr_rows, vr_rows, sizeof(vr_rows));
+        std::memcpy(ring[0].wep_rows, wep_rows, sizeof(wep_rows));
+        ring[1] = ring[0];
+        ring[1].tick_ms = 1033; ring[1].seq = 11;
+        ring[1].wep_world_pos[2] = 2.20f;
+        ring[1].hand_dst_pos[2]  = 2.20f;
+
+        // Blade emitter sits 0.30m ahead of Wep_Root along local +Z, interpolated at alpha = 0.50 (z = 2.10 + 0.30 = 2.40)
+        const float orig_maul_blade[16] = {
+            1,0,0,0,  0,1,0,0,  0,0,1,0,  1.0f, 1.2f, 2.40f, 1.0f
+        };
+        const float cur_tgt[3] = {1.0f, 1.2f, 2.35f};
+        const float maul_local_off[3] = {0.0f, 0.0f, 0.30f};
+        float patched[16]{};
+        float match_err = 999.0f;
+        const bool ok = compute_hero_emitter_saber_catchup_transform(
+            ring, 2u, 1050ull, orig_maul_blade,
+            0.045f, 0.035f, 0ull, cur_tgt, vr_rows,
+            patched, nullptr, &match_err, nullptr, maul_local_off);
+        check(ok && match_err < 1e-4f && near_f(patched[14], 2.65f, 1e-3f),
+              "Audit P1-3: Darth Maul 30cm double-bladed EmitterGraph tracks smoothly to <0.1mm");
+    }
+
+    // 5. P1-6: compute_muzzle_in_aim_space Hero 1P blaster mode omits 1P trooper -6cm hand_y_bias
+    {
+        FirstPersonWeaponDelta d{};
+        d.apply_hand_6dof = true;
+        d.lock_grip_to_hand = true;
+        d.base_y_offset = -0.12f;
+        d.base_z_offset = 0.0f;
+        d.hand_offset_from_head = {0.15f, -0.10f, -0.45f};
+        d.hand_orient = {0.0f, 0.0f, 0.0f, 1.0f};
+        const Vec3 m_1p = compute_muzzle_in_aim_space(d, 0.0f, 0.0f, 0.50f, 1.0f, false);
+        const Vec3 m_hero = compute_muzzle_in_aim_space(d, 0.0f, 0.0f, 0.50f, 1.0f, true);
+        check(near_f(m_hero.y - m_1p.y, 0.06f, 1e-3f),
+              "Audit P1-6: Hero 1P blaster muzzle removes 1P trooper -6cm hand_y_bias");
+    }
+
+    // 6. P1-8: VrMenu signature updates for hero_1p_up_m, weapon_pending when weapon_own=true, and paginates to #39 QuitGame
+    {
+        VrMenu menu;
+        menu.set_open(true, 1000ull);
+        VrMenuDisplayState st{};
+        st.cfg = swbf2vr::config::Config{};
+        st.weapon = "DH17";
+        st.weapon_own = true;
+        st.weapon_pending = false;
+        check(menu.render_if_needed(st, 1000ull), "Audit P1-8: VrMenu initial render");
+        check(!menu.render_if_needed(st, 1010ull), "Audit P1-8: VrMenu static skip");
+        st.weapon_pending = true;
+        check(menu.render_if_needed(st, 1020ull),
+              "Audit P1-8: VrMenu re-renders immediately when weapon_pending flips true with weapon_own=true");
+        st.weapon_pending = false;
+        menu.render_if_needed(st, 1030ull);
+        st.cfg.hero_1p_up_m = 0.14f;
+        check(menu.render_if_needed(st, 1040ull),
+              "Audit P1-8: VrMenu re-renders immediately when hero_1p_up_m changes");
+        st.cfg.reticle_scale = 0.20f;
+        check(menu.render_if_needed(st, 1050ull),
+              "v1.0.1: VrMenu re-renders immediately when reticle_scale changes");
+        check(std::strcmp(VrMenu::item_label(VrMenuItemId::ReticleScale), "Reticle Scale") == 0,
+              "v1.0.1: VrMenu exposes Reticle Scale item");
+
+        // Scroll down through all 40 items to QuitGame (index 39) and verify activation + final-page render
+        constexpr int kCount = static_cast<int>(VrMenuItemId::Count);
+        check(kCount == 40, "Audit P3: VrMenuItemId::Count equals 40");
+        ControllerState c{};
+        c.active = true;
+        VrMenuKeyInput k_down{};
+        k_down.down = true;
+        VrMenuKeyInput k_none{};
+        VrMenuKeyInput k_accept{};
+        k_accept.accept = true;
+        uint64_t t = 2000ull;
+        menu.update_input(c, k_none, t);  // Clear initial open-grace / prev_key_accept latch
+        t += 200ull;
+        for (int i = 0; i < kCount - 1; ++i) {
+            menu.update_input(c, k_down, t);
+            t += 200ull;
+            menu.update_input(c, k_none, t);
+            t += 200ull;
+        }
+        const VrMenuAction act_quit = menu.update_input(c, k_accept, t);
+        check(act_quit.adjust && act_quit.item == VrMenuItemId::QuitGame &&
+                  menu.render_if_needed(st, t + 10ull),
+              "Audit P1-8: VrMenu scrolls cleanly across all pages to item #40 (QuitGame)");
+        swbf2vr::config::Config r_lo{};
+        swbf2vr::config::parse_ini("reticle_scale = 0.05\n", r_lo);
+        swbf2vr::config::Config r_ok{};
+        swbf2vr::config::parse_ini("reticle_scale = 0.15\n", r_ok);
+        check(near_f(r_lo.reticle_scale, 0.15f) && near_f(r_ok.reticle_scale, 0.15f),
+              "v1.0.1: reticle_scale clamps cleanly down to 0.15 (15%)");
+    }
+
+    // 7. P0-6: get_base_game_transform expires stale Main Menu diorama Y and resets on notify_camera_respawn
+    {
+        reset_camera_patch_history();
+        const float diorama_tf[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0.0f, -2998.0f, 0.0f, 1.0f};
+        const HeadAimTracking aim{};
+        const uint64_t now = GetTickCount64();
+        record_camera_patch(diorama_tf, diorama_tf, aim, now);
+        float out_tf[16]{};
+        check(get_base_game_transform(out_tf, 250ull) && near_f(out_tf[13], -2998.0f, 1e-3f),
+              "Audit P0-6: fresh base transform returned within 250ms window");
+        notify_camera_respawn();
+        check(!get_base_game_transform(out_tf, 250ull),
+              "Audit P0-6: notify_camera_respawn clears stale Main Menu diorama transform");
+        // Simulate aged stamp (>250ms old)
+        record_camera_patch(diorama_tf, diorama_tf, aim, (now > 1000ull) ? (now - 1000ull) : 1ull);
+        check(!get_base_game_transform(out_tf, 250ull),
+              "Audit P0-6: aged Main Menu diorama transform (>250ms) expires cleanly for auto_2d_cutscene");
+        reset_camera_patch_history();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4023,6 +6108,8 @@ int main() {
     test_hud_opacity_and_muzzle_reticle();
     test_display_keep_awake_and_sdr_pq_color();
     test_pre_release_audit_fixes();
+    test_v101_volumetric_cutscene_and_hero_1p();
+    test_v101_pre_release_audit_fixes();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED %d unit tests\n", g_failures);
